@@ -1,0 +1,227 @@
+import React, { useMemo, useState } from "react";
+type Row = Record<string, string | number>;
+const seed: Row[] = [{
+  month: "Jan",
+  revenue: 42000,
+  orders: 320,
+  customers: 240
+}, {
+  month: "Feb",
+  revenue: 51000,
+  orders: 390,
+  customers: 280
+}, {
+  month: "Mar",
+  revenue: 47000,
+  orders: 365,
+  customers: 265
+}, {
+  month: "Apr",
+  revenue: 63000,
+  orders: 470,
+  customers: 340
+}, {
+  month: "May",
+  revenue: 58000,
+  orders: 440,
+  customers: 322
+}, {
+  month: "Jun",
+  revenue: 76000,
+  orders: 580,
+  customers: 415
+}, {
+  month: "Jul",
+  revenue: 69000,
+  orders: 530,
+  customers: 390
+}, {
+  month: "Aug",
+  revenue: 84000,
+  orders: 640,
+  customers: 470
+}, {
+  month: "Sep",
+  revenue: 91000,
+  orders: 710,
+  customers: 520
+}, {
+  month: "Oct",
+  revenue: 88000,
+  orders: 680,
+  customers: 505
+}, {
+  month: "Nov",
+  revenue: 104000,
+  orders: 790,
+  customers: 590
+}, {
+  month: "Dec",
+  revenue: 118000,
+  orders: 910,
+  customers: 680
+}];
+const money = (n: number) => new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  maximumFractionDigits: 0
+}).format(n);
+const nav = [["Overview", "▦"], ["Analytics", "◷"], ["Data explorer", "⌕"], ["Reports", "▤"], ["Customers", "♙"], ["Settings", "⚙"]];
+export const SmartDataAIDashboard = () => {
+  const [rows, setRows] = useState<Row[]>(seed),
+    [active, setActive] = useState("Overview"),
+    [query, setQuery] = useState(""),
+    [file, setFile] = useState(""),
+    [range, setRange] = useState("12 months"),
+    [notice, setNotice] = useState("Your workspace is ready. Upload a CSV to analyse your own data."),
+    [mobile, setMobile] = useState(false);
+  const keys = useMemo(() => Object.keys(rows[0] || {}), [rows]);
+  const revenueKey = keys.find(k => /revenue|sales|amount|income/i.test(k));
+  const orderKey = keys.find(k => /orders|order|transactions|quantity/i.test(k));
+  const customerKey = keys.find(k => /customers|customer|users|clients/i.test(k));
+  const total = (k?: string) => k ? rows.reduce((a, r) => a + (Number(r[k]) || 0), 0) : 0;
+  const revenue = total(revenueKey),
+    orders = total(orderKey),
+    customers = customerKey ? total(customerKey) : rows.length;
+  const avg = orders ? revenue / orders : 0;
+  const visible = rows.filter(r => Object.values(r).some(v => String(v).toLowerCase().includes(query.toLowerCase())));
+  const vals = rows.slice(-(range === "6 months" ? 6 : 12)).map(r => Number(revenueKey ? r[revenueKey] : 0) || 0);
+  const max = Math.max(1, ...vals),
+    min = Math.min(...vals);
+  const parse = (s: string) => {
+    const lines = s.trim().split(/\r?\n/);
+    if (lines.length < 2) throw Error("CSV में header और कम-से-कम एक row होनी चाहिए।");
+    const split = (line: string) => {
+      const out: string[] = [];
+      let cur = "",
+        q = false;
+      for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        if (c === '"') {
+          if (q && line[i + 1] === '"') {
+            cur += '"';
+            i++;
+          } else q = !q;
+        } else if (c === "," && !q) {
+          out.push(cur);
+          cur = "";
+        } else cur += c;
+      }
+      out.push(cur);
+      return out;
+    };
+    const h = split(lines[0]).map(x => x.trim());
+    return lines.slice(1).filter(Boolean).map(line => {
+      const c = split(line),
+        o: Row = {};
+      h.forEach((k, i) => {
+        const v = (c[i] || "").trim(),
+          n = Number(v);
+        o[k] = v !== "" && Number.isFinite(n) ? n : v;
+      });
+      return o;
+    });
+  };
+  const upload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      const d = parse(await f.text());
+      setRows(d);
+      setFile(f.name);
+      setNotice("Successfully imported " + d.length + " records.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Could not read this CSV.");
+    }
+  };
+  const exportData = () => {
+    const csv = [keys.join(","), ...visible.map(r => keys.map(k => JSON.stringify(r[k] ?? "")).join(","))].join("\n");
+    const a = document.createElement("a"),
+      u = URL.createObjectURL(new Blob([csv], {
+        type: "text/csv"
+      }));
+    a.href = u;
+    a.download = "smartdata-ai-report.csv";
+    a.click();
+    URL.revokeObjectURL(u);
+  };
+  const chart = vals.map((v, i) => ({
+    x: 32 + i * (576 / Math.max(1, vals.length - 1)),
+    y: 174 - v / max * 140,
+    v
+  }));
+  const path = chart.map((p, i) => (i ? "L" : "M") + p.x + "," + p.y).join(" ");
+  return <main className="sd-shell"><style>{`
+ @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+ .sd-shell{min-height:100vh;background:#090d18;color:#e8ecf8;font-family:Inter,system-ui,sans-serif;display:flex;font-size:14px}.sd-side{width:238px;flex-shrink:0;background:#0d1221;border-right:1px solid #20283b;padding:25px 16px;display:flex;flex-direction:column}.sd-brand{display:flex;align-items:center;gap:11px;padding:0 9px 32px}.sd-logo{width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,#7864ff,#d653ba);display:grid;place-items:center;font-size:20px;font-weight:800;color:white;box-shadow:0 5px 24px #795cff55}.sd-brand b{font-size:16px;letter-spacing:-.5px}.sd-brand small{display:block;color:#7e89a5;font-size:10px;margin-top:3px}.sd-label{color:#596681;font-size:9px;font-weight:800;letter-spacing:1.5px;padding:10px 12px}.sd-nav{display:flex;align-items:center;gap:12px;width:100%;padding:12px;border:0;background:transparent;color:#8792ac;border-radius:9px;text-align:left;margin:2px 0;cursor:pointer;font:inherit;font-size:12px}.sd-nav:hover,.sd-nav.active{background:linear-gradient(90deg,#6d5ce72c,#a14bd015);color:#c4baff}.sd-nav.active{box-shadow:inset 2px 0 #a18bff}.sd-bottom{margin-top:auto;background:linear-gradient(140deg,#211c48,#171b30);border:1px solid #39315f;padding:15px;border-radius:14px}.sd-bottom b{font-size:12px}.sd-bottom p{font-size:10px;color:#9ca5c1;line-height:1.6}.sd-main{min-width:0;flex:1}.sd-top{height:72px;border-bottom:1px solid #20283b;display:flex;align-items:center;justify-content:space-between;padding:0 30px;background:#0d1221}.sd-crumb{font-size:11px;color:#7985a1}.sd-search{background:#141b2d;border:1px solid #252f47;color:#dce2f5;border-radius:9px;padding:10px 14px;width:min(280px,30vw);outline:none}.sd-user{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:#30265b;color:#d7caff;font-weight:700}.sd-content{max-width:1500px;margin:auto;padding:28px 30px}.sd-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:24px}.sd-eyebrow{font-size:10px;color:#a995ff;font-weight:800;letter-spacing:1.6px}.sd-head h1{font-size:25px;letter-spacing:-1px;margin:8px 0 5px}.sd-muted{color:#78849f;font-size:11px}.sd-actions{display:flex;gap:9px;align-items:center}.sd-btn{border:1px solid #303a53;background:#171e31;color:#dce2f5;padding:10px 14px;border-radius:9px;font-weight:600;font-size:11px;cursor:pointer}.sd-primary{border:0;background:linear-gradient(110deg,#7563ff,#bd58c9);color:white;box-shadow:0 6px 20px #765cff30}.sd-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin-bottom:15px}.sd-card{background:linear-gradient(145deg,#151c2e,#111827);border:1px solid #252e43;border-radius:14px;padding:17px;min-width:0;box-shadow:0 8px 24px #0002}.sd-kpi-top{display:flex;justify-content:space-between;align-items:center;color:#8e9ab5;font-size:10px}.sd-kpi-icon{width:29px;height:29px;border-radius:9px;background:#7864ff22;color:#ad9eff;display:grid;place-items:center;font-size:15px}.sd-kpi{font-size:23px;font-weight:700;letter-spacing:-.8px;margin:12px 0 7px}.sd-change{color:#50d9a0;font-size:10px}.sd-change span{color:#77839e;margin-left:5px}.sd-panels{display:grid;grid-template-columns:1.8fr 1fr;gap:14px;margin-bottom:15px}.sd-panel-title{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:17px}.sd-panel-title b{font-size:13px}.sd-panel-title small{display:block;color:#75819b;font-size:10px;margin-top:5px}.sd-chart{width:100%;height:210px;overflow:visible}.sd-legend{display:flex;gap:16px;color:#8894ae;font-size:10px}.sd-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;background:#9b7cff}.sd-bars{display:flex;align-items:end;gap:8px;height:180px;padding:12px 3px 0;border-bottom:1px solid #273149}.sd-bar{flex:1;min-width:5px;border-radius:5px 5px 0 0;background:linear-gradient(180deg,#b45bd7,#685cff);opacity:.9}.sd-labels{display:flex;justify-content:space-between;color:#66728e;font-size:9px;margin-top:9px}.sd-insight{background:#191b37;border:1px solid #37315f;border-radius:11px;padding:14px;margin-top:13px}.sd-insight b{font-size:11px;color:#c6baff}.sd-insight p{font-size:10px;color:#8e99b6;line-height:1.6;margin-bottom:0}.sd-table{background:#121a2a;border:1px solid #252e43;border-radius:14px;overflow:hidden}.sd-table-head{display:flex;justify-content:space-between;align-items:center;padding:17px;border-bottom:1px solid #252e43}.sd-table-head b{font-size:13px}.sd-table-wrap{overflow:auto} .sd-table table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:11px}.sd-table th{text-align:left;color:#73809b;font-size:9px;text-transform:uppercase;letter-spacing:1px;background:#151e30;padding:12px 17px}.sd-table td{padding:13px 17px;border-top:1px solid #202a3e;color:#b8c1d7}.sd-table tr:hover td{background:#ffffff06}.sd-notice{border:1px solid #34305c;background:#171832;color:#bdb2ff;border-radius:10px;padding:11px 14px;font-size:10px;margin-bottom:15px}.sd-mobile{display:none}@media(max-width:900px){.sd-side{width:190px}.sd-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.sd-panels{grid-template-columns:1fr}.sd-content{padding:22px 18px}.sd-top{padding:0 18px}}@media(max-width:620px){.sd-side{display:none}.sd-top{height:60px;padding:0 14px}.sd-content{padding:20px 13px}.sd-head{align-items:flex-start;flex-direction:column}.sd-head h1{font-size:22px}.sd-grid{gap:9px}.sd-card{padding:13px}.sd-kpi{font-size:19px}.sd-search{width:145px}.sd-mobile{display:inline-block}.sd-actions{width:100%}.sd-btn{padding:9px 10px}}`}</style>
+ <aside className="sd-side"><div className="sd-brand"><div className="sd-logo">✦</div><div><b>SmartData <span style={{
+              color: "#a995ff"
+            }}>AI</span></b><small>INTELLIGENCE PLATFORM</small></div></div><div className="sd-label">WORKSPACE</div>{nav.map(([n, ic]) => <button key={n} onClick={() => setActive(n)} className={"sd-nav " + (active === n ? "active" : "")}><span style={{
+          fontSize: 16,
+          width: 18
+        }}>{ic}</span>{n}</button>)}<div className="sd-label" style={{
+        marginTop: 18
+      }}>CONNECT</div><button className="sd-nav" onClick={() => setNotice("Integrations are coming soon.")}>⌘　 Integrations</button><div className="sd-bottom"><b>✦ AI data assistant</b><p>Turn complex data into clear decisions. Smart insights for your business.</p><span style={{
+          color: "#a995ff",
+          fontSize: 10
+        }}>● Ready to analyse</span></div></aside>
+ <section className="sd-main"><header className="sd-top"><div><span className="sd-mobile" style={{
+            marginRight: 10
+          }} onClick={() => setMobile(!mobile)}>☰</span><span className="sd-crumb">Workspace　/　{active}</span></div><div style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 13
+        }}><input className="sd-search" placeholder="⌕  Search data..." value={query} onChange={e => setQuery(e.target.value)} /><span style={{
+            color: "#8a95af"
+          }}>♧</span><div className="sd-user">H</div></div></header>
+ <div className="sd-content"><div className="sd-head"><div><div className="sd-eyebrow">✦　DATA INTELLIGENCE</div><h1>{active === "Overview" ? "Analytics overview" : active}</h1><div className="sd-muted">Your business performance, visualised in one place.</div></div><div className="sd-actions"><select className="sd-btn" value={range} onChange={e => setRange(e.target.value)}><option>12 months</option><option>6 months</option></select><button className="sd-btn" onClick={exportData}>↓ Export</button><label className="sd-btn sd-primary">＋ Upload CSV<input type="file" accept=".csv,text/csv" onChange={upload} style={{
+                display: "none"
+              }} /></label></div></div>
+ <div className="sd-notice">✦　{notice}{file ? "　·　" + file : ""}</div>
+ <div className="sd-grid">{[["TOTAL REVENUE", money(revenue), "↗", "Revenue / sales"], ["TOTAL ORDERS", orders.toLocaleString("en-IN"), "▣", "Transactions recorded"], ["ACTIVE CUSTOMERS", customers.toLocaleString("en-IN"), "♙", "Customer records"], ["AVG. ORDER VALUE", money(avg), "◉", "Revenue per order"]].map(([l, v, ic, sub]) => <div className="sd-card" key={l}><div className="sd-kpi-top"><span>{l}</span><span className="sd-kpi-icon">{ic}</span></div><div className="sd-kpi">{v}</div><div className="sd-change">↗ Live dataset <span>{sub}</span></div></div>)}</div>
+ <div className="sd-panels"><div className="sd-card"><div className="sd-panel-title"><div><b>Revenue performance</b><small>Monthly revenue trend · INR</small></div><div className="sd-legend"><span><i className="sd-dot" />Revenue</span></div></div><svg className="sd-chart" viewBox="0 0 640 220" preserveAspectRatio="none"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#9674ff" stopOpacity=".35" /><stop offset="100%" stopColor="#9674ff" stopOpacity="0" /></linearGradient></defs>{[35, 80, 125, 170].map(y => <line key={y} x1="25" x2="620" y1={y} y2={y} stroke="#273149" strokeDasharray="4 5" />)}<path d={path + " L " + chart[chart.length - 1]?.x + ",190 L " + chart[0]?.x + ",190 Z"} fill="url(#area)" /><path d={path} fill="none" stroke="#a18aff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{chart.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#d2baff" stroke="#8d70ff" strokeWidth="2"><title>{money(p.v)}</title></circle>)}</svg><div className="sd-labels">{rows.slice(-(range === "6 months" ? 6 : 12)).map((r, i) => <span key={i}>{String(r.month || r.date || i + 1).slice(0, 3)}</span>)}</div></div>
+ <div className="sd-card"><div className="sd-panel-title"><div><b>Dataset health</b><small>Field completeness and data quality</small></div><span style={{
+                color: "#55d9a2",
+                fontSize: 10
+              }}>● Analysed</span></div>{keys.slice(0, 6).map(k => {
+              const count = rows.filter(r => r[k] !== "" && r[k] != null).length,
+                pct = Math.round(count / Math.max(1, rows.length) * 100);
+              return <div key={k} style={{
+                marginBottom: 15
+              }}><div style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  fontSize: 10,
+                  marginBottom: 7,
+                  color: "#aeb8ce"
+                }}><span>{k}</span><span>{pct}%</span></div><div style={{
+                  height: 6,
+                  background: "#273149",
+                  borderRadius: 8,
+                  overflow: "hidden"
+                }}><div style={{
+                    height: "100%",
+                    width: pct + "%",
+                    background: "linear-gradient(90deg,#7665ff,#c05dce)",
+                    borderRadius: 8
+                  }} /></div></div>;
+            })}<div className="sd-insight"><b>✦ Smart insight</b><p>{revenueKey ? "Your dataset contains " + rows.length + " records. Total tracked revenue is " + money(revenue) + "." : "Upload a sales CSV with revenue, orders and customer columns to unlock business KPIs."}</p></div></div></div>
+ <div className="sd-table"><div className="sd-table-head"><div><b>Data explorer</b><div className="sd-muted" style={{
+                marginTop: 4
+              }}>Search and inspect your imported records</div></div><button className="sd-btn" onClick={exportData}>↓ Download CSV</button></div><div className="sd-table-wrap"><table><thead><tr>{keys.map(k => <th key={k}>{k}</th>)}</tr></thead><tbody>{visible.slice(0, 10).map((r, i) => <tr key={i}>{keys.map(k => <td key={k}>{String(r[k] ?? "—")}</td>)}</tr>)}</tbody></table>{!visible.length && <div style={{
+              padding: 25,
+              color: "#8591aa",
+              textAlign: "center"
+            }}>No matching records.</div>}</div><div style={{
+            padding: "12px 17px",
+            color: "#687590",
+            fontSize: 10,
+            borderTop: "1px solid #252e43"
+          }}>Showing {Math.min(10, visible.length)} of {visible.length} records　·　{keys.length} fields　·　{rows.length} total rows</div></div>
+ <footer style={{
+          textAlign: "center",
+          color: "#596681",
+          fontSize: 10,
+          padding: "25px 0"
+        }}>SMARTDATA AI　·　Analytics workspace</footer></div></section></main>;
+};
