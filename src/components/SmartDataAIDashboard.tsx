@@ -102,6 +102,7 @@ export const SmartDataAIDashboard = () => {
     if (!nonEmpty.length) throw new Error("चुनी गई शीट में कोई डेटा नहीं मिला।");
     const originalKeys = Array.from(new Set(nonEmpty.flatMap(row => Object.keys(row))));
     const usefulKeys = originalKeys.filter(key => nonEmpty.some(row => row[key] !== null && row[key] !== undefined && String(row[key]).trim() !== ""));
+    const missing = nonEmpty.reduce((count, row) => count + usefulKeys.filter(key => row[key] === null || row[key] === undefined || String(row[key]).trim() === "").length, 0);
     const names = usefulKeys.map((key, index) => key.replace(/\s+/g, " ").trim() || "Column " + (index + 1));
     const seen = new Set<string>();
     let duplicates = 0;
