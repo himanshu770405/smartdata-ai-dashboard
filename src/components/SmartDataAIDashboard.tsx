@@ -93,14 +93,32 @@ export const SmartDataAIDashboard = () => {
   const avg = orders ? revenue / orders : 0;
   const visible = rows.filter(r => Object.values(r).some(v => String(v).toLowerCase().includes(query.toLowerCase())));
   const chartLimit = range === "6 months" ? 6 : 12;
-  const groupKey = dateKey && new Set(rows.map(r => String(r[dateKey] ?? "")).filter(Boolean)).size > 1 ? dateKey : itemKey;
+  const dateGroup = (value: unknown): string | null => {
+    const raw = String(value ?? "").trim();
+    if (!raw) return null;
+    const iso = raw.match(/^(\\d{4})[-/](\\d{1,2})/);
+    if (iso) return iso[1] + "-" + String(iso[2]).padStart(2, "0");
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) {
+      const d = new Date(parsed);
+      return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+    }
+    return null;
+  };
+  const numericKeys = keys.filter(k => rows.some(r => r[k] !== "" && r[k] != null && Number.isFinite(Number(String(r[k]).replace(/[,₹$£€ ]/g, "")))));
+  const chartValueKey = revenueKey || numericKeys.find(k => !/^(id|zip|postal|phone|year)$/i.test(k)) || "";
+  const dateBuckets = dateKey ? rows.map(r => dateGroup(r[dateKey])) : [];
+  const canGroupByMonth = dateBuckets.filter(Boolean).length >= Math.max(2, rows.length * 0.5);
+  const groupKey = canGroupByMonth ? dateKey : (itemKey || keys.find(k => rows.some(r => typeof r[k] === "string") && new Set(rows.map(r => String(r[k] ?? "")).filter(Boolean)).size <= 20));
   const grouped = groupKey
     ? Array.from(rows.reduce((map, row) => {
-        const label = String(row[groupKey] ?? "Unknown").trim() || "Unknown";
-        map.set(label, (map.get(label) || 0) + (Number(revenueKey ? row[revenueKey] : 0) || 0));
+        const rawLabel = canGroupByMonth ? dateGroup(row[groupKey]) : String(row[groupKey] ?? "").trim();
+        const label = rawLabel || "Unknown";
+        const value = Number(String(row[chartValueKey] ?? 0).replace(/[,₹$£€ ]/g, "")) || 0;
+        map.set(label, (map.get(label) || 0) + value);
         return map;
       }, new Map<string, number>()).entries()).map(([label, value]) => ({ label, value }))
-    : rows.slice(0, chartLimit).map((row, index) => ({ label: dateKey ? String(row[dateKey] ?? `Record ${index + 1}`) : `Record ${index + 1}`, value: Number(revenueKey ? row[revenueKey] : 0) || 0 }));
+    : rows.slice(0, chartLimit).map((row, index) => ({ label: `Record ${index + 1}`, value: Number(String(row[chartValueKey] ?? 0).replace(/[,₹$£€ ]/g, "")) || 0 }));
   const chartData = grouped.slice(-chartLimit);
   const vals = chartData.map(point => point.value);
   const max = Math.max(1, ...vals);
@@ -183,13 +201,31 @@ export const SmartDataAIDashboard = () => {
       let result: { rows: Row[]; stats: CleaningStats };
       if (ext === "zip") {
         const zip = await JSZip.loadAsync(await f.arrayBuffer());
-        const candidates = Object.values(zip.files).filter(entry =>
-          !entry.dir && /\.(xlsx|xls|xlsm|csv)$/i.test(entry.name) && !entry.name.split("/").some(part => part.startsWith("."))
-        );
-        if (!candidates.length) throw new Error("ZIP में CSV या Excel (.xlsx/.xls) फाइल नहीं मिली।");
-        const chosen = candidates.sort((a, b) => a.name.localeCompare(b.name))[0];
-        result = readWorkbook(await chosen.async("arraybuffer"));
-        setFile(f.name + " → " + chosen.name + " / " + result.stats.sheet);
+        const candidates = Object.values(zip.files).filter(entry => {
+          const name = entry.name.replace(/\\\\/g, "/");
+          const parts = name.split("/");
+          return !entry.dir && /\\.(xlsx|xls|xlsm|csv)$/i.test(name) &&
+            !parts.some(part => part === "__MACOSX" || part.startsWith("._") || (part.startsWith(".") && part !== "."));
+        });
+        if (!candidates.length) throw new Error("ZIP के अंदर CSV या Excel फाइल नहीं मिली। ZIP में .csv, .xlsx या .xls फाइल होनी चाहिए।");
+        const parsed: Array<{ name: string; data: { rows: Row[]; stats: CleaningStats }; score: number }> = [];
+        const errors: string[] = [];
+        for (const entry of candidates) {
+          try {
+            const data = readWorkbook(await entry.async("arraybuffer"));
+            const missingRate = data.stats.missing / Math.max(1, data.stats.kept * data.stats.columns);
+            const lower = entry.name.toLowerCase();
+            const nameBonus = /clean|final|solution|dataset|data/i.test(lower) ? 500 : /readme|sample|example|template/i.test(lower) ? -500 : 0;
+            parsed.push({ name: entry.name, data, score: data.stats.kept * 3 + data.stats.columns * 35 - missingRate * 100 + nameBonus });
+          } catch (error) {
+            errors.push(entry.name + ": " + (error instanceof Error ? error.message : "read error"));
+          }
+        }
+        if (!parsed.length) throw new Error("ZIP में फाइल मिली, लेकिन कोई usable dataset नहीं पढ़ा जा सका। " + errors.slice(0, 2).join(" | "));
+        parsed.sort((a, b) => b.score - a.score);
+        const chosen = parsed[0];
+        result = chosen.data;
+        setFile(f.name + " → " + chosen.name + " / " + result.stats.sheet + (parsed.length > 1 ? " (best dataset selected from " + parsed.length + " files)" : ""));
       } else if (["xlsx", "xls", "xlsm", "csv"].includes(ext || "")) {
         result = readWorkbook(await f.arrayBuffer());
         setFile(f.name + " / " + result.stats.sheet);
@@ -251,7 +287,7 @@ export const SmartDataAIDashboard = () => {
               }} /></label></div></div>
  <div className="sd-notice">✦　{notice}{file ? "　·　" + file : ""}{cleaning ? "　·　Cleaned " + cleaning.kept + "/" + cleaning.input + " rows; removed " + cleaning.blank + " blank rows and " + cleaning.duplicates + " exact duplicates; " + cleaning.missing + " empty cells flagged." : ""}</div>
  <div className="sd-grid">{[["TOTAL REVENUE", money(revenue), "↗", "Revenue / sales"], ["TOTAL ORDERS", orders.toLocaleString("en-IN"), "▣", "Transactions recorded"], [customerKey ? "UNIQUE CUSTOMERS" : itemKey ? "UNIQUE ITEMS" : "DATA ROWS", (customerKey ? customers : itemKey ? new Set(rows.map(r=>String(r[itemKey])).filter(Boolean)).size : rows.length).toLocaleString("en-IN"), "♙", customerKey ? "Distinct customers" : itemKey ? "Distinct products/items" : "Clean records"], ["AVG. ORDER VALUE", money(avg), "◉", "Revenue per order"]].map(([l, v, ic, sub]) => <div className="sd-card" key={l}><div className="sd-kpi-top"><span>{l}</span><span className="sd-kpi-icon">{ic}</span></div><div className="sd-kpi">{v}</div><div className="sd-change">↗ Live dataset <span>{sub}</span></div></div>)}</div>
- <div className="sd-panels"><div className="sd-card"><div className="sd-panel-title"><div><b>Revenue performance</b><small>Monthly revenue trend · INR</small></div><div className="sd-legend"><span><i className="sd-dot" />Revenue</span></div></div><svg className="sd-chart" viewBox="0 0 640 220" preserveAspectRatio="none"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#9674ff" stopOpacity=".35" /><stop offset="100%" stopColor="#9674ff" stopOpacity="0" /></linearGradient></defs>{[35, 80, 125, 170].map(y => <line key={y} x1="25" x2="620" y1={y} y2={y} stroke="#273149" strokeDasharray="4 5" />)}<path d={path + " L " + chart[chart.length - 1]?.x + ",190 L " + chart[0]?.x + ",190 Z"} fill="url(#area)" /><path d={path} fill="none" stroke="#a18aff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{chart.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#d2baff" stroke="#8d70ff" strokeWidth="2"><title>{money(p.v)}</title></circle>)}</svg><div className="sd-labels">{chart.map((p, i) => <span key={i} title={p.label}>{p.label.length > 9 ? p.label.slice(0, 8) + "…" : p.label}</span>)}</div></div>
+ <div className="sd-panels"><div className="sd-card"><div className="sd-panel-title"><div><b>Revenue performance</b><small>{chartValueKey || "Numeric field"} total · {canGroupByMonth ? "Monthly trend" : groupKey ? "Grouped by " + groupKey : "Record-wise"}{revenueKey ? " · INR" : ""}</small></div><div className="sd-legend"><span><i className="sd-dot" />Revenue</span></div></div><svg className="sd-chart" viewBox="0 0 640 220" preserveAspectRatio="none"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#9674ff" stopOpacity=".35" /><stop offset="100%" stopColor="#9674ff" stopOpacity="0" /></linearGradient></defs>{[35, 80, 125, 170].map(y => <line key={y} x1="25" x2="620" y1={y} y2={y} stroke="#273149" strokeDasharray="4 5" />)}<path d={path + " L " + chart[chart.length - 1]?.x + ",190 L " + chart[0]?.x + ",190 Z"} fill="url(#area)" /><path d={path} fill="none" stroke="#a18aff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{chart.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#d2baff" stroke="#8d70ff" strokeWidth="2"><title>{money(p.v)}</title></circle>)}</svg><div className="sd-labels">{chart.map((p, i) => <span key={i} title={p.label}>{p.label.length > 9 ? p.label.slice(0, 8) + "…" : p.label}</span>)}</div></div>
  <div className="sd-card"><div className="sd-panel-title"><div><b>Dataset health</b><small>Field completeness and data quality</small></div><span style={{
                 color: "#55d9a2",
                 fontSize: 10
@@ -277,7 +313,7 @@ export const SmartDataAIDashboard = () => {
                     background: "linear-gradient(90deg,#7665ff,#c05dce)",
                     borderRadius: 8
                   }} /></div></div>;
-            })}<div className="sd-insight"><b>✦ Smart insight</b><p>{revenueKey ? "Your dataset contains " + rows.length + " records. Total tracked revenue is " + money(revenue) + "." : "Upload a sales CSV with revenue, orders and customer columns to unlock business KPIs."}</p></div></div></div>
+            })}<div className="sd-insight"><b>✦ Smart insight</b><p>{revenueKey ? "Analysed " + rows.length + " records across " + keys.length + " fields. " + (revenueKey ? "Detected revenue total: " + money(revenue) + "." : "Chart uses " + chartValueKey + " as its numeric measure.") : "Dataset loaded. Add numeric columns to unlock meaningful totals and charts."}</p></div></div></div>
  <div className="sd-table"><div className="sd-table-head"><div><b>Data explorer</b><div className="sd-muted" style={{
                 marginTop: 4
               }}>Search and inspect your imported records</div></div><button className="sd-btn" onClick={exportData}>↓ Download CSV</button></div><div className="sd-table-wrap"><table><thead><tr>{keys.map(k => <th key={k}>{k}</th>)}</tr></thead><tbody>{visible.slice(0, 10).map((r, i) => <tr key={i}>{keys.map(k => <td key={k}>{typeof r[k] === "number" ? new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(r[k]) : String(r[k] ?? "—")}</td>)}</tr>)}</tbody></table>{!visible.length && <div style={{
