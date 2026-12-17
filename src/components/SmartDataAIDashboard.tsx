@@ -78,25 +78,53 @@ export const SmartDataAIDashboard = () => {
     [notice, setNotice] = useState("Your workspace is ready. Upload a CSV to analyse your own data."),
     [mobile, setMobile] = useState(false);
   const keys = useMemo(() => Object.keys(rows[0] || {}), [rows]);
-  const revenueKey = keys.find(k => /revenue|sales|amount|income/i.test(k));
-  const orderKey = keys.find(k => /orders|order|transactions|quantity/i.test(k));
-  const customerKey = keys.find(k => /customers|customer|users|clients/i.test(k));
-  const total = (k?: string) => k ? rows.reduce((a, r) => a + (Number(r[k]) || 0), 0) : 0;
-  const revenue = total(revenueKey),
-    orders = total(orderKey),
-    customers = customerKey ? total(customerKey) : rows.length;
+  const findKey = (patterns: RegExp[]) => keys.find(k => patterns.some(p => p.test(k.trim())));
+  const revenueKey = findKey([/^total$/i,/total.?amount/i,/revenue/i,/sales/i,/net.?amount/i,/^amount$/i,/income/i]);
+  const dateKey = findKey([/^date$/i,/date|time/i]);
+  const orderKey = findKey([/^order.?id$/i,/transaction.?id/i,/invoice.?id/i]);
+  const customerKey = findKey([/^customer/i,/^client/i,/^user/i,/^item$/i,/^product$/i]);
+  const total = (k?: string) => k ? rows.reduce((a, r) => a + (typeof r[k] === "number" ? Number(r[k]) : (Number(String(r[k]).replace(/[,₹$£€ ]/g,"")) || 0)), 0) : 0;
+  const revenue = total(revenueKey);
+  const orders = orderKey ? new Set(rows.map(r=>String(r[orderKey])).filter(Boolean)).size : rows.length;
+  const customers = customerKey ? new Set(rows.map(r=>String(r[customerKey])).filter(Boolean)).size : rows.length;
   const avg = orders ? revenue / orders : 0;
   const visible = rows.filter(r => Object.values(r).some(v => String(v).toLowerCase().includes(query.toLowerCase())));
   const vals = rows.slice(-(range === "6 months" ? 6 : 12)).map(r => Number(revenueKey ? r[revenueKey] : 0) || 0);
   const max = Math.max(1, ...vals),
     min = Math.min(...vals);
   const readWorkbook = (buffer: ArrayBuffer): Row[] => {
-    const workbook = XLSX.read(buffer, { type: "array", cellDates: true });
-    const firstSheet = workbook.SheetNames[0];
-    if (!firstSheet) throw new Error("इस फाइल में कोई worksheet नहीं मिली।");
-    const data = XLSX.utils.sheet_to_json<Row>(workbook.Sheets[firstSheet], { defval: "" });
-    if (!data.length) throw new Error("चुनी गई sheet खाली है।");
-    return data;
+    const workbook = XLSX.read(buffer, { type: "array", cellDates: true, raw: true });
+    if (!workbook.SheetNames.length) throw new Error("इस फाइल में कोई worksheet नहीं मिली।");
+    const candidates = workbook.SheetNames.map(name => {
+      const sheet = workbook.Sheets[name];
+      const matrix = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: "", raw: true }) as any[][];
+      let best: {headerIndex:number; headers:string[]; rows:Row[]; score:number}|null = null;
+      for (let hi=0; hi<Math.min(matrix.length,30); hi++) {
+        const rawHeader = matrix[hi] || [];
+        const headers = rawHeader.map((v,i)=>String(v ?? "").trim() || "Column " + (i+1));
+        const filled = rawHeader.filter(v=>String(v ?? "").trim()!=="").length;
+        if (filled < 2) continue;
+        const dataRows = matrix.slice(hi+1).filter(row=>row?.some(v=>v!==""&&v!==null&&v!==undefined));
+        if (!dataRows.length) continue;
+        const named = headers.filter(h=>!/^Column \d+$/.test(h));
+        const headerText = named.join(" ").toLowerCase();
+        const semantic = (headerText.match(/date|item|product|price|unit|amount|total|revenue|sales|customer|order|quantity|discount|tax/g)||[]).length;
+        const nonEmpty = dataRows.reduce((n,row)=>n+row.filter(v=>v!==""&&v!==null&&v!==undefined).length,0);
+        const score = semantic*100 + named.length*10 + dataRows.length + nonEmpty;
+        const rows:Row[] = dataRows.map(row=>{
+          const obj:Row={};
+          headers.forEach((h,i)=>{const v=row[i]; if(v!==undefined&&v!==null&&v!=="") obj[h]=v instanceof Date?v.toISOString().slice(0,10):v;});
+          return obj;
+        }).filter(row=>Object.keys(row).length>0);
+        if(!best||score>best.score) best={headerIndex:hi,headers,rows,score};
+      }
+      return {name, ...best};
+    }).filter(s=>s.rows?.length);
+    if(!candidates.length) throw new Error("किसी भी शीट में सही header row और data नहीं मिला।");
+    candidates.sort((a,b)=>(b.score||0)-(a.score||0));
+    const selected=candidates[0];
+    if(!selected.rows?.length) throw new Error("चुनी गई sheet खाली है।");
+    return selected.rows;
   };
   const upload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
@@ -120,7 +148,7 @@ export const SmartDataAIDashboard = () => {
         throw new Error("कृपया CSV, Excel (.xlsx/.xls) या ZIP dataset अपलोड करें।");
       }
       setRows(imported);
-      setNotice("Successfully imported " + imported.length + " records from " + f.name + ".");
+      setNotice("Imported " + imported.length + " records. Excel में header row अपने-आप पहचानी गई; KPI अब Total/Revenue और unique records से निकलेगा।");
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "फाइल पढ़ी नहीं जा सकी।");
     } finally {
