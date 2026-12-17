@@ -1,4 +1,6 @@
 import React, { useMemo, useState } from "react";
+import * as XLSX from "xlsx";
+import JSZip from "jszip";
 type Row = Record<string, string | number>;
 const seed: Row[] = [{
   month: "Jan",
@@ -88,50 +90,41 @@ export const SmartDataAIDashboard = () => {
   const vals = rows.slice(-(range === "6 months" ? 6 : 12)).map(r => Number(revenueKey ? r[revenueKey] : 0) || 0);
   const max = Math.max(1, ...vals),
     min = Math.min(...vals);
-  const parse = (s: string) => {
-    const lines = s.trim().split(/\r?\n/);
-    if (lines.length < 2) throw Error("CSV में header और कम-से-कम एक row होनी चाहिए।");
-    const split = (line: string) => {
-      const out: string[] = [];
-      let cur = "",
-        q = false;
-      for (let i = 0; i < line.length; i++) {
-        const c = line[i];
-        if (c === '"') {
-          if (q && line[i + 1] === '"') {
-            cur += '"';
-            i++;
-          } else q = !q;
-        } else if (c === "," && !q) {
-          out.push(cur);
-          cur = "";
-        } else cur += c;
-      }
-      out.push(cur);
-      return out;
-    };
-    const h = split(lines[0]).map(x => x.trim());
-    return lines.slice(1).filter(Boolean).map(line => {
-      const c = split(line),
-        o: Row = {};
-      h.forEach((k, i) => {
-        const v = (c[i] || "").trim(),
-          n = Number(v);
-        o[k] = v !== "" && Number.isFinite(n) ? n : v;
-      });
-      return o;
-    });
+  const readWorkbook = (buffer: ArrayBuffer): Row[] => {
+    const workbook = XLSX.read(buffer, { type: "array", cellDates: true });
+    const firstSheet = workbook.SheetNames[0];
+    if (!firstSheet) throw new Error("इस फाइल में कोई worksheet नहीं मिली।");
+    const data = XLSX.utils.sheet_to_json<Row>(workbook.Sheets[firstSheet], { defval: "" });
+    if (!data.length) throw new Error("चुनी गई sheet खाली है।");
+    return data;
   };
   const upload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
     try {
-      const d = parse(await f.text());
-      setRows(d);
-      setFile(f.name);
-      setNotice("Successfully imported " + d.length + " records.");
+      const ext = f.name.toLowerCase().split(".").pop();
+      let imported: Row[] = [];
+      if (ext === "zip") {
+        const zip = await JSZip.loadAsync(await f.arrayBuffer());
+        const candidates = Object.values(zip.files).filter(entry =>
+          !entry.dir && /\\.(xlsx|xls|xlsm|csv)$/i.test(entry.name) && !entry.name.split("/").some(part => part.startsWith("."))
+        );
+        if (!candidates.length) throw new Error("ZIP में CSV या Excel (.xlsx/.xls) फाइल नहीं मिली।");
+        const chosen = candidates.sort((a,b) => a.name.localeCompare(b.name))[0];
+        imported = readWorkbook(await chosen.async("arraybuffer"));
+        setFile(f.name + " → " + chosen.name);
+      } else if (["xlsx","xls","xlsm","csv"].includes(ext || "")) {
+        imported = readWorkbook(await f.arrayBuffer());
+        setFile(f.name);
+      } else {
+        throw new Error("कृपया CSV, Excel (.xlsx/.xls) या ZIP dataset अपलोड करें।");
+      }
+      setRows(imported);
+      setNotice("Successfully imported " + imported.length + " records from " + f.name + ".");
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Could not read this CSV.");
+      setNotice(err instanceof Error ? err.message : "फाइल पढ़ी नहीं जा सकी।");
+    } finally {
+      e.target.value = "";
     }
   };
   const exportData = () => {
@@ -174,7 +167,7 @@ export const SmartDataAIDashboard = () => {
         }}><input className="sd-search" placeholder="⌕  Search data..." value={query} onChange={e => setQuery(e.target.value)} /><span style={{
             color: "#8a95af"
           }}>♧</span><div className="sd-user">H</div></div></header>
- <div className="sd-content"><div className="sd-head"><div><div className="sd-eyebrow">✦　DATA INTELLIGENCE</div><h1>{active === "Overview" ? "Analytics overview" : active}</h1><div className="sd-muted">Your business performance, visualised in one place.</div></div><div className="sd-actions"><select className="sd-btn" value={range} onChange={e => setRange(e.target.value)}><option>12 months</option><option>6 months</option></select><button className="sd-btn" onClick={exportData}>↓ Export</button><label className="sd-btn sd-primary">＋ Upload CSV<input type="file" accept=".csv,text/csv" onChange={upload} style={{
+ <div className="sd-content"><div className="sd-head"><div><div className="sd-eyebrow">✦　DATA INTELLIGENCE</div><h1>{active === "Overview" ? "Analytics overview" : active}</h1><div className="sd-muted">Your business performance, visualised in one place.</div></div><div className="sd-actions"><select className="sd-btn" value={range} onChange={e => setRange(e.target.value)}><option>12 months</option><option>6 months</option></select><button className="sd-btn" onClick={exportData}>↓ Export</button><label className="sd-btn sd-primary">＋ Upload Dataset<input type="file" accept=".csv,.xlsx,.xls,.xlsm,.zip,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,application/zip" onChange={upload} style={{
                 display: "none"
               }} /></label></div></div>
  <div className="sd-notice">✦　{notice}{file ? "　·　" + file : ""}</div>
