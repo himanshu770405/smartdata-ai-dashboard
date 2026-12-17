@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import * as XLSX from "xlsx";
 import JSZip from "jszip";
 type Row = Record<string, string | number>;
+type CleaningStats = { input:number; kept:number; blank:number; duplicates:number; columns:number; sheet:string };
 const seed: Row[] = [{
   month: "Jan",
   revenue: 42000,
@@ -76,13 +77,15 @@ export const SmartDataAIDashboard = () => {
     [file, setFile] = useState(""),
     [range, setRange] = useState("12 months"),
     [notice, setNotice] = useState("Your workspace is ready. Upload a CSV to analyse your own data."),
-    [mobile, setMobile] = useState(false);
+    [mobile, setMobile] = useState(false),
+    [cleaning, setCleaning] = useState<CleaningStats | null>(null);
   const keys = useMemo(() => Object.keys(rows[0] || {}), [rows]);
   const findKey = (patterns: RegExp[]) => keys.find(k => patterns.some(p => p.test(k.trim())));
   const revenueKey = findKey([/^total$/i,/total.?amount/i,/revenue/i,/sales/i,/net.?amount/i,/^amount$/i,/income/i]);
   const dateKey = findKey([/^date$/i,/date|time/i]);
   const orderKey = findKey([/^order.?id$/i,/transaction.?id/i,/invoice.?id/i]);
-  const customerKey = findKey([/^customer/i,/^client/i,/^user/i,/^item$/i,/^product$/i]);
+  const customerKey = findKey([/^customer/i,/^client/i,/^user/i]);
+  const itemKey = findKey([/^item$/i,/^product$/i,/^sku$/i]);
   const total = (k?: string) => k ? rows.reduce((a, r) => a + (typeof r[k] === "number" ? Number(r[k]) : (Number(String(r[k]).replace(/[,₹$£€ ]/g,"")) || 0)), 0) : 0;
   const revenue = total(revenueKey);
   const orders = orderKey ? new Set(rows.map(r=>String(r[orderKey])).filter(Boolean)).size : rows.length;
@@ -92,63 +95,95 @@ export const SmartDataAIDashboard = () => {
   const vals = rows.slice(-(range === "6 months" ? 6 : 12)).map(r => Number(revenueKey ? r[revenueKey] : 0) || 0);
   const max = Math.max(1, ...vals),
     min = Math.min(...vals);
-  const readWorkbook = (buffer: ArrayBuffer): Row[] => {
+  const cleanRows = (source: Row[], sheet: string): { rows: Row[]; stats: CleaningStats } => {
+    const input = source.length;
+    const nonEmpty = source.filter(row => Object.values(row).some(v => v !== null && v !== undefined && String(v).trim() !== ""));
+    const blank = input - nonEmpty.length;
+    if (!nonEmpty.length) throw new Error("चुनी गई शीट में कोई डेटा नहीं मिला।");
+    const originalKeys = Array.from(new Set(nonEmpty.flatMap(row => Object.keys(row))));
+    const usefulKeys = originalKeys.filter(key => nonEmpty.some(row => row[key] !== null && row[key] !== undefined && String(row[key]).trim() !== ""));
+    const names = usefulKeys.map((key, index) => key.replace(/\s+/g, " ").trim() || "Column " + (index + 1));
+    const seen = new Set<string>();
+    let duplicates = 0;
+    const rows: Row[] = [];
+    for (const old of nonEmpty) {
+      const row: Row = {};
+      usefulKeys.forEach((key, index) => {
+        let value: any = old[key];
+        if (value === null || value === undefined) value = "";
+        if (typeof value === "string") value = value.replace(/\u00a0/g, " ").trim();
+        if (value instanceof Date && !Number.isNaN(value.getTime())) value = value.toISOString().slice(0, 10);
+        row[names[index]] = value;
+      });
+      const signature = JSON.stringify(names.map(k => {
+        const v = row[k];
+        return typeof v === "string" ? v.toLowerCase().replace(/\s+/g, " ").trim() : v;
+      }));
+      if (seen.has(signature)) { duplicates++; continue; }
+      seen.add(signature);
+      rows.push(row);
+    }
+    if (!rows.length) throw new Error("Cleaning के बाद कोई usable row नहीं बची।");
+    return { rows, stats: { input, kept: rows.length, blank, duplicates, columns: usefulKeys.length, sheet } };
+  };
+  const readWorkbook = (buffer: ArrayBuffer): { rows: Row[]; stats: CleaningStats } => {
     const workbook = XLSX.read(buffer, { type: "array", cellDates: true, raw: true });
     if (!workbook.SheetNames.length) throw new Error("इस फाइल में कोई worksheet नहीं मिली।");
-    const candidates: Array<{name:string; rows:Row[]; score:number}> = workbook.SheetNames.map(name => {
-      const sheet = workbook.Sheets[name];
-      const matrix = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: "", raw: true }) as any[][];
-      let best: {headerIndex:number; headers:string[]; rows:Row[]; score:number}|null = null;
-      for (let hi=0; hi<Math.min(matrix.length,30); hi++) {
+    const candidates: Array<{ name: string; rows: Row[]; score: number }> = workbook.SheetNames.map(name => {
+      const matrix = XLSX.utils.sheet_to_json<any[]>(workbook.Sheets[name], { header: 1, defval: "", raw: true }) as any[][];
+      let best: { rows: Row[]; score: number } | null = null;
+      for (let hi = 0; hi < Math.min(matrix.length, 40); hi++) {
         const rawHeader = matrix[hi] || [];
-        const headers = rawHeader.map((v,i)=>String(v ?? "").trim() || "Column " + (i+1));
-        const filled = rawHeader.filter(v=>String(v ?? "").trim()!=="").length;
-        if (filled < 2) continue;
-        const dataRows = matrix.slice(hi+1).filter(row=>row?.some(v=>v!==""&&v!==null&&v!==undefined));
+        const headers = rawHeader.map((v, i) => String(v ?? "").trim() || "Column " + (i + 1));
+        const named = rawHeader.filter(v => String(v ?? "").trim() !== "");
+        if (named.length < 2) continue;
+        const dataRows = matrix.slice(hi + 1).filter(row => row?.some(v => v !== "" && v !== null && v !== undefined));
         if (!dataRows.length) continue;
-        const named = headers.filter(h=>!/^Column \d+$/.test(h));
-        const headerText = named.join(" ").toLowerCase();
-        const semantic = (headerText.match(/date|item|product|price|unit|amount|total|revenue|sales|customer|order|quantity|discount|tax/g)||[]).length;
-        const nonEmpty = dataRows.reduce((n,row)=>n+row.filter(v=>v!==""&&v!==null&&v!==undefined).length,0);
-        const score = semantic*100 + named.length*10 + dataRows.length + nonEmpty;
-        const rows:Row[] = dataRows.map(row=>{
-          const obj:Row={};
-          headers.forEach((h,i)=>{const v=row[i]; if(v!==undefined&&v!==null&&v!=="") obj[h]=v instanceof Date?v.toISOString().slice(0,10):v;});
+        const headerText = named.map(v => String(v)).join(" ").toLowerCase();
+        const semantic = (headerText.match(/date|item|product|price|unit|amount|total|revenue|sales|customer|order|quantity|discount|tax|invoice|id/g) || []).length;
+        const nonEmptyCells = dataRows.reduce((n, row) => n + row.filter(v => v !== "" && v !== null && v !== undefined).length, 0);
+        const score = semantic * 100 + named.length * 10 + dataRows.length + nonEmptyCells;
+        const mapped = dataRows.map(row => {
+          const obj: Row = {};
+          headers.forEach((h, i) => { const v = row[i]; obj[h] = v instanceof Date ? v.toISOString().slice(0, 10) : (v ?? ""); });
           return obj;
-        }).filter(row=>Object.keys(row).length>0);
-        if(!best||score>best.score) best={headerIndex:hi,headers,rows,score};
+        });
+        if (!best || score > best.score) best = { rows: mapped, score };
       }
-      return best ? {name, rows:best.rows, score:best.score} : {name, rows:[], score:0};
-    }).filter(s=>s.rows.length>0);
-    if(!candidates.length) throw new Error("किसी भी शीट में सही header row और data नहीं मिला।");
-    candidates.sort((a,b)=>(b.score||0)-(a.score||0));
-    const selected=candidates[0];
-    if(!selected || !selected.rows.length) throw new Error("चुनी गई sheet खाली है।");
-    return selected.rows;
+      return best ? { name, rows: best.rows, score: best.score } : { name, rows: [], score: 0 };
+    }).filter(s => s.rows.length);
+    if (!candidates.length) throw new Error("किसी भी शीट में सही header row और data नहीं मिला।");
+    candidates.sort((a, b) => {
+      const priority = (n: string) => /solution/i.test(n) ? 4 : /cleaned|final/i.test(n) ? 3 : /data/i.test(n) ? 2 : /problem/i.test(n) ? 0 : 1;
+      return b.score - a.score || priority(b.name) - priority(a.name);
+    });
+    const selected = candidates[0];
+    return cleanRows(selected.rows, selected.name);
   };
   const upload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
     try {
       const ext = f.name.toLowerCase().split(".").pop();
-      let imported: Row[] = [];
+      let result: { rows: Row[]; stats: CleaningStats };
       if (ext === "zip") {
         const zip = await JSZip.loadAsync(await f.arrayBuffer());
         const candidates = Object.values(zip.files).filter(entry =>
-          !entry.dir && /\\.(xlsx|xls|xlsm|csv)$/i.test(entry.name) && !entry.name.split("/").some(part => part.startsWith("."))
+          !entry.dir && /\.(xlsx|xls|xlsm|csv)$/i.test(entry.name) && !entry.name.split("/").some(part => part.startsWith("."))
         );
         if (!candidates.length) throw new Error("ZIP में CSV या Excel (.xlsx/.xls) फाइल नहीं मिली।");
-        const chosen = candidates.sort((a,b) => a.name.localeCompare(b.name))[0];
-        imported = readWorkbook(await chosen.async("arraybuffer"));
-        setFile(f.name + " → " + chosen.name);
-      } else if (["xlsx","xls","xlsm","csv"].includes(ext || "")) {
-        imported = readWorkbook(await f.arrayBuffer());
-        setFile(f.name);
+        const chosen = candidates.sort((a, b) => a.name.localeCompare(b.name))[0];
+        result = readWorkbook(await chosen.async("arraybuffer"));
+        setFile(f.name + " → " + chosen.name + " / " + result.stats.sheet);
+      } else if (["xlsx", "xls", "xlsm", "csv"].includes(ext || "")) {
+        result = readWorkbook(await f.arrayBuffer());
+        setFile(f.name + " / " + result.stats.sheet);
       } else {
         throw new Error("कृपया CSV, Excel (.xlsx/.xls) या ZIP dataset अपलोड करें।");
       }
-      setRows(imported);
-      setNotice("Imported " + imported.length + " records. Excel में header row अपने-आप पहचानी गई; KPI अब Total/Revenue और unique records से निकलेगा।");
+      setRows(result.rows);
+      setCleaning(result.stats);
+      setNotice("पहले data cleaning पूरी हुई, फिर dashboard तैयार किया गया।");
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "फाइल पढ़ी नहीं जा सकी।");
     } finally {
@@ -198,8 +233,8 @@ export const SmartDataAIDashboard = () => {
  <div className="sd-content"><div className="sd-head"><div><div className="sd-eyebrow">✦　DATA INTELLIGENCE</div><h1>{active === "Overview" ? "Analytics overview" : active}</h1><div className="sd-muted">Your business performance, visualised in one place.</div></div><div className="sd-actions"><select className="sd-btn" value={range} onChange={e => setRange(e.target.value)}><option>12 months</option><option>6 months</option></select><button className="sd-btn" onClick={exportData}>↓ Export</button><label className="sd-btn sd-primary">＋ Upload Dataset<input type="file" accept=".csv,.xlsx,.xls,.xlsm,.zip,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,application/zip" onChange={upload} style={{
                 display: "none"
               }} /></label></div></div>
- <div className="sd-notice">✦　{notice}{file ? "　·　" + file : ""}</div>
- <div className="sd-grid">{[["TOTAL REVENUE", money(revenue), "↗", "Revenue / sales"], ["TOTAL ORDERS", orders.toLocaleString("en-IN"), "▣", "Transactions recorded"], ["ACTIVE CUSTOMERS", customers.toLocaleString("en-IN"), "♙", "Customer records"], ["AVG. ORDER VALUE", money(avg), "◉", "Revenue per order"]].map(([l, v, ic, sub]) => <div className="sd-card" key={l}><div className="sd-kpi-top"><span>{l}</span><span className="sd-kpi-icon">{ic}</span></div><div className="sd-kpi">{v}</div><div className="sd-change">↗ Live dataset <span>{sub}</span></div></div>)}</div>
+ <div className="sd-notice">✦　{notice}{file ? "　·　" + file : ""}{cleaning ? "　·　Cleaned " + cleaning.kept + "/" + cleaning.input + " rows; removed " + cleaning.blank + " blank and " + cleaning.duplicates + " exact duplicates." : ""}</div>
+ <div className="sd-grid">{[["TOTAL REVENUE", money(revenue), "↗", "Revenue / sales"], ["TOTAL ORDERS", orders.toLocaleString("en-IN"), "▣", "Transactions recorded"], [customerKey ? "UNIQUE CUSTOMERS" : itemKey ? "UNIQUE ITEMS" : "DATA ROWS", (customerKey ? customers : itemKey ? new Set(rows.map(r=>String(r[itemKey])).filter(Boolean)).size : rows.length).toLocaleString("en-IN"), "♙", customerKey ? "Distinct customers" : itemKey ? "Distinct products/items" : "Clean records"], ["AVG. ORDER VALUE", money(avg), "◉", "Revenue per order"]].map(([l, v, ic, sub]) => <div className="sd-card" key={l}><div className="sd-kpi-top"><span>{l}</span><span className="sd-kpi-icon">{ic}</span></div><div className="sd-kpi">{v}</div><div className="sd-change">↗ Live dataset <span>{sub}</span></div></div>)}</div>
  <div className="sd-panels"><div className="sd-card"><div className="sd-panel-title"><div><b>Revenue performance</b><small>Monthly revenue trend · INR</small></div><div className="sd-legend"><span><i className="sd-dot" />Revenue</span></div></div><svg className="sd-chart" viewBox="0 0 640 220" preserveAspectRatio="none"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#9674ff" stopOpacity=".35" /><stop offset="100%" stopColor="#9674ff" stopOpacity="0" /></linearGradient></defs>{[35, 80, 125, 170].map(y => <line key={y} x1="25" x2="620" y1={y} y2={y} stroke="#273149" strokeDasharray="4 5" />)}<path d={path + " L " + chart[chart.length - 1]?.x + ",190 L " + chart[0]?.x + ",190 Z"} fill="url(#area)" /><path d={path} fill="none" stroke="#a18aff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{chart.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#d2baff" stroke="#8d70ff" strokeWidth="2"><title>{money(p.v)}</title></circle>)}</svg><div className="sd-labels">{rows.slice(-(range === "6 months" ? 6 : 12)).map((r, i) => <span key={i}>{String(r[dateKey || ""] || r.month || i + 1).slice(0, 3)}</span>)}</div></div>
  <div className="sd-card"><div className="sd-panel-title"><div><b>Dataset health</b><small>Field completeness and data quality</small></div><span style={{
                 color: "#55d9a2",
