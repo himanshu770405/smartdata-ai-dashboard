@@ -2,7 +2,7 @@ import React, { useMemo, useState } from "react";
 import * as XLSX from "xlsx";
 import JSZip from "jszip";
 type Row = Record<string, string | number>;
-type CleaningStats = { input:number; kept:number; blank:number; duplicates:number; columns:number; sheet:string };
+type CleaningStats = { input:number; kept:number; blank:number; duplicates:number; missing:number; columns:number; sheet:string };
 const seed: Row[] = [{
   month: "Jan",
   revenue: 42000,
@@ -113,6 +113,11 @@ export const SmartDataAIDashboard = () => {
         if (value === null || value === undefined) value = "";
         if (typeof value === "string") value = value.replace(/\u00a0/g, " ").trim();
         if (value instanceof Date && !Number.isNaN(value.getTime())) value = value.toISOString().slice(0, 10);
+        const numericColumn = /price|amount|total|revenue|sales|cost|discount|tax|quantity|qty|unit|profit/i.test(names[index]);
+        if (numericColumn && typeof value === "string" && value !== "") {
+          const numeric = value.replace(/[₹$£€,\s]/g, "");
+          if (/^-?\d+(\.\d+)?$/.test(numeric)) value = Number(numeric);
+        }
         row[names[index]] = value;
       });
       const signature = JSON.stringify(names.map(k => {
@@ -124,7 +129,7 @@ export const SmartDataAIDashboard = () => {
       rows.push(row);
     }
     if (!rows.length) throw new Error("Cleaning के बाद कोई usable row नहीं बची।");
-    return { rows, stats: { input, kept: rows.length, blank, duplicates, columns: usefulKeys.length, sheet } };
+    return { rows, stats: { input, kept: rows.length, blank, duplicates, missing, columns: usefulKeys.length, sheet } };
   };
   const readWorkbook = (buffer: ArrayBuffer): { rows: Row[]; stats: CleaningStats } => {
     const workbook = XLSX.read(buffer, { type: "array", cellDates: true, raw: true });
@@ -233,7 +238,7 @@ export const SmartDataAIDashboard = () => {
  <div className="sd-content"><div className="sd-head"><div><div className="sd-eyebrow">✦　DATA INTELLIGENCE</div><h1>{active === "Overview" ? "Analytics overview" : active}</h1><div className="sd-muted">Your business performance, visualised in one place.</div></div><div className="sd-actions"><select className="sd-btn" value={range} onChange={e => setRange(e.target.value)}><option>12 months</option><option>6 months</option></select><button className="sd-btn" onClick={exportData}>↓ Export</button><label className="sd-btn sd-primary">＋ Upload Dataset<input type="file" accept=".csv,.xlsx,.xls,.xlsm,.zip,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,application/zip" onChange={upload} style={{
                 display: "none"
               }} /></label></div></div>
- <div className="sd-notice">✦　{notice}{file ? "　·　" + file : ""}{cleaning ? "　·　Cleaned " + cleaning.kept + "/" + cleaning.input + " rows; removed " + cleaning.blank + " blank and " + cleaning.duplicates + " exact duplicates." : ""}</div>
+ <div className="sd-notice">✦　{notice}{file ? "　·　" + file : ""}{cleaning ? "　·　Cleaned " + cleaning.kept + "/" + cleaning.input + " rows; removed " + cleaning.blank + " blank rows and " + cleaning.duplicates + " exact duplicates; " + cleaning.missing + " empty cells flagged." : ""}</div>
  <div className="sd-grid">{[["TOTAL REVENUE", money(revenue), "↗", "Revenue / sales"], ["TOTAL ORDERS", orders.toLocaleString("en-IN"), "▣", "Transactions recorded"], [customerKey ? "UNIQUE CUSTOMERS" : itemKey ? "UNIQUE ITEMS" : "DATA ROWS", (customerKey ? customers : itemKey ? new Set(rows.map(r=>String(r[itemKey])).filter(Boolean)).size : rows.length).toLocaleString("en-IN"), "♙", customerKey ? "Distinct customers" : itemKey ? "Distinct products/items" : "Clean records"], ["AVG. ORDER VALUE", money(avg), "◉", "Revenue per order"]].map(([l, v, ic, sub]) => <div className="sd-card" key={l}><div className="sd-kpi-top"><span>{l}</span><span className="sd-kpi-icon">{ic}</span></div><div className="sd-kpi">{v}</div><div className="sd-change">↗ Live dataset <span>{sub}</span></div></div>)}</div>
  <div className="sd-panels"><div className="sd-card"><div className="sd-panel-title"><div><b>Revenue performance</b><small>Monthly revenue trend · INR</small></div><div className="sd-legend"><span><i className="sd-dot" />Revenue</span></div></div><svg className="sd-chart" viewBox="0 0 640 220" preserveAspectRatio="none"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#9674ff" stopOpacity=".35" /><stop offset="100%" stopColor="#9674ff" stopOpacity="0" /></linearGradient></defs>{[35, 80, 125, 170].map(y => <line key={y} x1="25" x2="620" y1={y} y2={y} stroke="#273149" strokeDasharray="4 5" />)}<path d={path + " L " + chart[chart.length - 1]?.x + ",190 L " + chart[0]?.x + ",190 Z"} fill="url(#area)" /><path d={path} fill="none" stroke="#a18aff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{chart.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#d2baff" stroke="#8d70ff" strokeWidth="2"><title>{money(p.v)}</title></circle>)}</svg><div className="sd-labels">{rows.slice(-(range === "6 months" ? 6 : 12)).map((r, i) => <span key={i}>{String(r[dateKey || ""] || r.month || i + 1).slice(0, 3)}</span>)}</div></div>
  <div className="sd-card"><div className="sd-panel-title"><div><b>Dataset health</b><small>Field completeness and data quality</small></div><span style={{
