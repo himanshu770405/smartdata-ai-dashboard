@@ -1,0 +1,1 @@
+import { SmartDataAIDashboard } from "./components/SmartDataAIDashboard";export default function App(){return <SmartDataAIDashboard/>;}
