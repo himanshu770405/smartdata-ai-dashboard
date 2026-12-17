@@ -95,7 +95,7 @@ export const SmartDataAIDashboard = () => {
   const readWorkbook = (buffer: ArrayBuffer): Row[] => {
     const workbook = XLSX.read(buffer, { type: "array", cellDates: true, raw: true });
     if (!workbook.SheetNames.length) throw new Error("इस फाइल में कोई worksheet नहीं मिली।");
-    const candidates = workbook.SheetNames.map(name => {
+    const candidates: Array<{name:string; rows:Row[]; score:number}> = workbook.SheetNames.map(name => {
       const sheet = workbook.Sheets[name];
       const matrix = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: "", raw: true }) as any[][];
       let best: {headerIndex:number; headers:string[]; rows:Row[]; score:number}|null = null;
@@ -118,12 +118,12 @@ export const SmartDataAIDashboard = () => {
         }).filter(row=>Object.keys(row).length>0);
         if(!best||score>best.score) best={headerIndex:hi,headers,rows,score};
       }
-      return {name, ...best};
-    }).filter(s=>s.rows?.length);
+      return best ? {name, rows:best.rows, score:best.score} : {name, rows:[], score:0};
+    }).filter(s=>s.rows.length>0);
     if(!candidates.length) throw new Error("किसी भी शीट में सही header row और data नहीं मिला।");
     candidates.sort((a,b)=>(b.score||0)-(a.score||0));
     const selected=candidates[0];
-    if(!selected.rows?.length) throw new Error("चुनी गई sheet खाली है।");
+    if(!selected || !selected.rows.length) throw new Error("चुनी गई sheet खाली है।");
     return selected.rows;
   };
   const upload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -200,7 +200,7 @@ export const SmartDataAIDashboard = () => {
               }} /></label></div></div>
  <div className="sd-notice">✦　{notice}{file ? "　·　" + file : ""}</div>
  <div className="sd-grid">{[["TOTAL REVENUE", money(revenue), "↗", "Revenue / sales"], ["TOTAL ORDERS", orders.toLocaleString("en-IN"), "▣", "Transactions recorded"], ["ACTIVE CUSTOMERS", customers.toLocaleString("en-IN"), "♙", "Customer records"], ["AVG. ORDER VALUE", money(avg), "◉", "Revenue per order"]].map(([l, v, ic, sub]) => <div className="sd-card" key={l}><div className="sd-kpi-top"><span>{l}</span><span className="sd-kpi-icon">{ic}</span></div><div className="sd-kpi">{v}</div><div className="sd-change">↗ Live dataset <span>{sub}</span></div></div>)}</div>
- <div className="sd-panels"><div className="sd-card"><div className="sd-panel-title"><div><b>Revenue performance</b><small>Monthly revenue trend · INR</small></div><div className="sd-legend"><span><i className="sd-dot" />Revenue</span></div></div><svg className="sd-chart" viewBox="0 0 640 220" preserveAspectRatio="none"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#9674ff" stopOpacity=".35" /><stop offset="100%" stopColor="#9674ff" stopOpacity="0" /></linearGradient></defs>{[35, 80, 125, 170].map(y => <line key={y} x1="25" x2="620" y1={y} y2={y} stroke="#273149" strokeDasharray="4 5" />)}<path d={path + " L " + chart[chart.length - 1]?.x + ",190 L " + chart[0]?.x + ",190 Z"} fill="url(#area)" /><path d={path} fill="none" stroke="#a18aff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{chart.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#d2baff" stroke="#8d70ff" strokeWidth="2"><title>{money(p.v)}</title></circle>)}</svg><div className="sd-labels">{rows.slice(-(range === "6 months" ? 6 : 12)).map((r, i) => <span key={i}>{String(r.month || r.date || i + 1).slice(0, 3)}</span>)}</div></div>
+ <div className="sd-panels"><div className="sd-card"><div className="sd-panel-title"><div><b>Revenue performance</b><small>Monthly revenue trend · INR</small></div><div className="sd-legend"><span><i className="sd-dot" />Revenue</span></div></div><svg className="sd-chart" viewBox="0 0 640 220" preserveAspectRatio="none"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#9674ff" stopOpacity=".35" /><stop offset="100%" stopColor="#9674ff" stopOpacity="0" /></linearGradient></defs>{[35, 80, 125, 170].map(y => <line key={y} x1="25" x2="620" y1={y} y2={y} stroke="#273149" strokeDasharray="4 5" />)}<path d={path + " L " + chart[chart.length - 1]?.x + ",190 L " + chart[0]?.x + ",190 Z"} fill="url(#area)" /><path d={path} fill="none" stroke="#a18aff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{chart.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#d2baff" stroke="#8d70ff" strokeWidth="2"><title>{money(p.v)}</title></circle>)}</svg><div className="sd-labels">{rows.slice(-(range === "6 months" ? 6 : 12)).map((r, i) => <span key={i}>{String(r[dateKey || ""] || r.month || i + 1).slice(0, 3)}</span>)}</div></div>
  <div className="sd-card"><div className="sd-panel-title"><div><b>Dataset health</b><small>Field completeness and data quality</small></div><span style={{
                 color: "#55d9a2",
                 fontSize: 10
