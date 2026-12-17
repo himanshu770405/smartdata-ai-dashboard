@@ -92,9 +92,18 @@ export const SmartDataAIDashboard = () => {
   const customers = customerKey ? new Set(rows.map(r=>String(r[customerKey])).filter(Boolean)).size : rows.length;
   const avg = orders ? revenue / orders : 0;
   const visible = rows.filter(r => Object.values(r).some(v => String(v).toLowerCase().includes(query.toLowerCase())));
-  const vals = rows.slice(-(range === "6 months" ? 6 : 12)).map(r => Number(revenueKey ? r[revenueKey] : 0) || 0);
-  const max = Math.max(1, ...vals),
-    min = Math.min(...vals);
+  const chartLimit = range === "6 months" ? 6 : 12;
+  const groupKey = dateKey && new Set(rows.map(r => String(r[dateKey] ?? "")).filter(Boolean)).size > 1 ? dateKey : itemKey;
+  const grouped = groupKey
+    ? Array.from(rows.reduce((map, row) => {
+        const label = String(row[groupKey] ?? "Unknown").trim() || "Unknown";
+        map.set(label, (map.get(label) || 0) + (Number(revenueKey ? row[revenueKey] : 0) || 0));
+        return map;
+      }, new Map<string, number>()).entries()).map(([label, value]) => ({ label, value }))
+    : rows.slice(0, chartLimit).map((row, index) => ({ label: dateKey ? String(row[dateKey] ?? `Record ${index + 1}`) : `Record ${index + 1}`, value: Number(revenueKey ? row[revenueKey] : 0) || 0 }));
+  const chartData = grouped.slice(-chartLimit);
+  const vals = chartData.map(point => point.value);
+  const max = Math.max(1, ...vals);
   const cleanRows = (source: Row[], sheet: string): { rows: Row[]; stats: CleaningStats } => {
     const input = source.length;
     const nonEmpty = source.filter(row => Object.values(row).some(v => v !== null && v !== undefined && String(v).trim() !== ""));
@@ -210,7 +219,8 @@ export const SmartDataAIDashboard = () => {
   const chart = vals.map((v, i) => ({
     x: 32 + i * (576 / Math.max(1, vals.length - 1)),
     y: 174 - v / max * 140,
-    v
+    v,
+    label: chartData[i]?.label || `Record ${i + 1}`
   }));
   const path = chart.map((p, i) => (i ? "L" : "M") + p.x + "," + p.y).join(" ");
   return <main className="sd-shell"><style>{`
@@ -241,7 +251,7 @@ export const SmartDataAIDashboard = () => {
               }} /></label></div></div>
  <div className="sd-notice">✦　{notice}{file ? "　·　" + file : ""}{cleaning ? "　·　Cleaned " + cleaning.kept + "/" + cleaning.input + " rows; removed " + cleaning.blank + " blank rows and " + cleaning.duplicates + " exact duplicates; " + cleaning.missing + " empty cells flagged." : ""}</div>
  <div className="sd-grid">{[["TOTAL REVENUE", money(revenue), "↗", "Revenue / sales"], ["TOTAL ORDERS", orders.toLocaleString("en-IN"), "▣", "Transactions recorded"], [customerKey ? "UNIQUE CUSTOMERS" : itemKey ? "UNIQUE ITEMS" : "DATA ROWS", (customerKey ? customers : itemKey ? new Set(rows.map(r=>String(r[itemKey])).filter(Boolean)).size : rows.length).toLocaleString("en-IN"), "♙", customerKey ? "Distinct customers" : itemKey ? "Distinct products/items" : "Clean records"], ["AVG. ORDER VALUE", money(avg), "◉", "Revenue per order"]].map(([l, v, ic, sub]) => <div className="sd-card" key={l}><div className="sd-kpi-top"><span>{l}</span><span className="sd-kpi-icon">{ic}</span></div><div className="sd-kpi">{v}</div><div className="sd-change">↗ Live dataset <span>{sub}</span></div></div>)}</div>
- <div className="sd-panels"><div className="sd-card"><div className="sd-panel-title"><div><b>Revenue performance</b><small>Monthly revenue trend · INR</small></div><div className="sd-legend"><span><i className="sd-dot" />Revenue</span></div></div><svg className="sd-chart" viewBox="0 0 640 220" preserveAspectRatio="none"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#9674ff" stopOpacity=".35" /><stop offset="100%" stopColor="#9674ff" stopOpacity="0" /></linearGradient></defs>{[35, 80, 125, 170].map(y => <line key={y} x1="25" x2="620" y1={y} y2={y} stroke="#273149" strokeDasharray="4 5" />)}<path d={path + " L " + chart[chart.length - 1]?.x + ",190 L " + chart[0]?.x + ",190 Z"} fill="url(#area)" /><path d={path} fill="none" stroke="#a18aff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{chart.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#d2baff" stroke="#8d70ff" strokeWidth="2"><title>{money(p.v)}</title></circle>)}</svg><div className="sd-labels">{rows.slice(-(range === "6 months" ? 6 : 12)).map((r, i) => <span key={i}>{String(r[dateKey || ""] || r.month || i + 1).slice(0, 3)}</span>)}</div></div>
+ <div className="sd-panels"><div className="sd-card"><div className="sd-panel-title"><div><b>Revenue performance</b><small>Monthly revenue trend · INR</small></div><div className="sd-legend"><span><i className="sd-dot" />Revenue</span></div></div><svg className="sd-chart" viewBox="0 0 640 220" preserveAspectRatio="none"><defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#9674ff" stopOpacity=".35" /><stop offset="100%" stopColor="#9674ff" stopOpacity="0" /></linearGradient></defs>{[35, 80, 125, 170].map(y => <line key={y} x1="25" x2="620" y1={y} y2={y} stroke="#273149" strokeDasharray="4 5" />)}<path d={path + " L " + chart[chart.length - 1]?.x + ",190 L " + chart[0]?.x + ",190 Z"} fill="url(#area)" /><path d={path} fill="none" stroke="#a18aff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{chart.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r="3.5" fill="#d2baff" stroke="#8d70ff" strokeWidth="2"><title>{money(p.v)}</title></circle>)}</svg><div className="sd-labels">{chart.map((p, i) => <span key={i} title={p.label}>{p.label.length > 9 ? p.label.slice(0, 8) + "…" : p.label}</span>)}</div></div>
  <div className="sd-card"><div className="sd-panel-title"><div><b>Dataset health</b><small>Field completeness and data quality</small></div><span style={{
                 color: "#55d9a2",
                 fontSize: 10
@@ -270,7 +280,7 @@ export const SmartDataAIDashboard = () => {
             })}<div className="sd-insight"><b>✦ Smart insight</b><p>{revenueKey ? "Your dataset contains " + rows.length + " records. Total tracked revenue is " + money(revenue) + "." : "Upload a sales CSV with revenue, orders and customer columns to unlock business KPIs."}</p></div></div></div>
  <div className="sd-table"><div className="sd-table-head"><div><b>Data explorer</b><div className="sd-muted" style={{
                 marginTop: 4
-              }}>Search and inspect your imported records</div></div><button className="sd-btn" onClick={exportData}>↓ Download CSV</button></div><div className="sd-table-wrap"><table><thead><tr>{keys.map(k => <th key={k}>{k}</th>)}</tr></thead><tbody>{visible.slice(0, 10).map((r, i) => <tr key={i}>{keys.map(k => <td key={k}>{String(r[k] ?? "—")}</td>)}</tr>)}</tbody></table>{!visible.length && <div style={{
+              }}>Search and inspect your imported records</div></div><button className="sd-btn" onClick={exportData}>↓ Download CSV</button></div><div className="sd-table-wrap"><table><thead><tr>{keys.map(k => <th key={k}>{k}</th>)}</tr></thead><tbody>{visible.slice(0, 10).map((r, i) => <tr key={i}>{keys.map(k => <td key={k}>{typeof r[k] === "number" ? new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(r[k]) : String(r[k] ?? "—")}</td>)}</tr>)}</tbody></table>{!visible.length && <div style={{
               padding: 25,
               color: "#8591aa",
               textAlign: "center"
