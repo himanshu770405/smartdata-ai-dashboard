@@ -184,30 +184,29 @@ export function SmartDataAIDashboard(){
  },[datasets]);
  const selectFiles=(e:React.ChangeEvent<HTMLInputElement>)=>{const incoming=Array.from(e.target.files||[]);if(incoming.length)setSelectedFiles(prev=>{const seen=new Set(prev.map(f=>f.name+'|'+f.size+'|'+f.lastModified));return [...prev,...incoming.filter(f=>!seen.has(f.name+'|'+f.size+'|'+f.lastModified))];});e.target.value='';};
  const upload=async(selected:File[])=>{
-  if(!selected.length)return;setBusy(true);setNotice('Scanning '+selected.length+' upload(s), extracting archives and cleaning tables…');
-  const parsed:Dataset[]=[];const errors:string[]=[];let scanned=0;
-  const parseOne=async(buffer:ArrayBuffer,name:string)=>{
-   const ext=name.toLowerCase().split('.').pop();
-   if(['json','jsonl'].includes(ext||'')){const t=new TextDecoder().decode(buffer);const d=ext==='jsonl'?t.split(/\r?\n/).filter(Boolean).map(x=>JSON.parse(x)):JSON.parse(t);const arr=Array.isArray(d)?d:Array.isArray((d as any)?.data)?(d as any).data:[d];parsed.push(clean(arr as Row[],name));return;}
-   if(['csv','tsv','txt','xlsx','xls','xlsm','ods'].includes(ext||'')){const result=parseFile(buffer,name);if(!result.length)throw new Error('No usable table or worksheet found');parsed.push(...result);return;}
-   throw new Error('Unsupported file type');
-  };
+  if(!selected.length)return;
+  setBusy(true);
+  setNotice('Uploading '+selected.length+' file(s) to secure processing server…');
   try{
-   for(const f of selected){
+   const form=new FormData();
+   selected.forEach(file=>form.append('files',file,file.name));
+   const response=await fetch('https://smartdata-ai-backend.onrender.com/api/upload',{method:'POST',body:form});
+   const payload=await response.json();
+   if(!response.ok)throw new Error(payload.error||'Backend upload failed ('+response.status+')');
+   const parsed:Dataset[]=[];
+   const errors:string[]=[];
+   for(const item of (payload.datasets||[])){
     try{
-     if(f.name.toLowerCase().endsWith('.zip')){
-      const zip=await JSZip.loadAsync(await f.arrayBuffer());const files=Object.values(zip.files).filter(z=>!z.dir&&/\.(csv|tsv|txt|xlsx|xls|xlsm|ods|json|jsonl)$/i.test(z.name)&&!z.name.split('/').some(p=>p==='__MACOSX'||p.startsWith('._')||p.startsWith('.')));
-      scanned+=files.length;
-      if(!files.length){errors.push(f.name+': no supported data files inside');continue;}
-      for(const z of files){try{await parseOne(await z.async('arraybuffer'),z.name);}catch(err){errors.push(z.name+': '+(err instanceof Error?err.message:'read error'));}}
-     }else{scanned++;await parseOne(await f.arrayBuffer(),f.name);}
-    }catch(err){errors.push(f.name+': '+(err instanceof Error?err.message:'read error'));}
+     if(!Array.isArray(item.rows)||!item.rows.length)throw new Error('No usable rows returned');
+     parsed.push(clean(item.rows as Row[],item.sheetName?item.name+' / '+item.sheetName:item.name));
+    }catch(err){errors.push(item.name+': '+(err instanceof Error?err.message:'read error'));}
    }
-   if(!parsed.length)throw new Error('No usable dataset found. Supported: ZIP, CSV, TSV, TXT, XLSX, XLS, XLSM, ODS, JSON and JSONL. '+errors.slice(0,3).join(' | '));
-   setDatasets(prev=>[...prev,...parsed]);setActiveId(parsed[0].id);setMetric('');setQuery('');setSelectedFiles([]);
+   if(!parsed.length)throw new Error('Server extracted the files but no usable datasets were returned. '+errors.slice(0,3).join(' | '));
+   setDatasets(prev=>[...prev,...parsed]);
+   setActiveId(parsed[0].id);setMetric('');setQuery('');setSelectedFiles([]);
    const all=parsed.reduce((s,d)=>s+d.rows.length,0),dup=parsed.reduce((s,d)=>s+d.duplicates,0),miss=parsed.reduce((s,d)=>s+d.missing,0);
-   setNotice(scanned+' files scanned · '+parsed.length+' tables/sheets loaded · '+fmt(all)+' clean rows · '+fmt(dup)+' exact duplicates removed · '+fmt(miss)+' missing cells flagged · '+errors.length+' skipped. Related datasets are being matched automatically.');
-  }catch(err){setNotice(err instanceof Error?err.message:'Files could not be read.');}
+   setNotice('Server job '+payload.jobId+' · '+selected.length+' uploads · '+parsed.length+' tables/sheets loaded · '+fmt(all)+' clean rows · '+fmt(dup)+' exact duplicates removed · '+fmt(miss)+' missing cells flagged · '+errors.length+' skipped. Related datasets are being matched automatically.');
+  }catch(err){setNotice(err instanceof Error?err.message:'Files could not be processed by the server.');}
   finally{setBusy(false);}
  };
  const exportCsv=()=>{if(!active)return;const csv=[displayHeaders.map(h=>'"'+h.replace(/"/g,'""')+'"').join(','),...visible.map(r=>displayHeaders.map(h=>'"'+String(displayValue(r,h)??'').replace(/"/g,'""')+'"').join(','))].join('\r\n');const url=URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='smartdata-cleaned.csv';a.click();URL.revokeObjectURL(url);};
