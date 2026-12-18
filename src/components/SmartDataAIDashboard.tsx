@@ -22,13 +22,20 @@ const labelFor=(column:string,fields:string[])=>fields.find(h=>h!==column&&canon
 const isIdField=(h:string)=>/(^|[_\s-])(id|key|code|uuid|sku|zip|postal)([_\s-]|$)/i.test(h)||/(id|_key|_code|_uuid|_sku)$/i.test(h);
 const fieldBase=(h:string)=>canonicalKey(h).replace(/[^a-z0-9]/g,'');
 const safeField=(h:string)=>norm(h).replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
+const semanticKey=(h:string)=>{
+ const k=norm(h).replace(/[^a-z0-9]+/g,' ').trim().split(' ');
+ const aliases:Record<string,string>={item:'product',sku:'product',products:'product',items:'product',seller:'seller',vendor:'seller',merchant:'seller',client:'customer',buyer:'customer',user:'customer',dept:'department',cat:'category',unitcost:'unit cost'};
+ const tokens=k.map(t=>aliases[t]||t);
+ return tokens.filter(t=>!['id','key','code','uuid','name','title','label','description','fk','pk'].includes(t)).join(' ').trim();
+};
 const joinCandidate=(left:string,right:string)=>{
- if(!isIdField(left)||!isIdField(right))return false;
- const a=fieldBase(left),b=fieldBase(right);
- // Match same semantic keys (product_id ↔ product_id), and allow a generic
- // primary key (id) to match a named foreign key (product_id) only after
- // value-overlap validation in joinStats().
- return a===b||!a||!b;
+ const a=semanticKey(left),b=semanticKey(right);
+ if(isIdField(left)||isIdField(right)){
+  if(!isIdField(left)||!isIdField(right))return false;
+  return a===b||!a||!b;
+ }
+ // Descriptive dimensions can link too (e.g. Category ↔ Unit Cost Category).
+ return !!a&&a===b;
 };
 const joinStats=(a:Dataset,b:Dataset,ha:string,hb:string)=>{
  const index=new Map<string,Row[]>();
@@ -39,7 +46,8 @@ const joinStats=(a:Dataset,b:Dataset,ha:string,hb:string)=>{
  const coverage=matches/Math.max(1,Math.min(av.size,bv.size));
  const generic=!fieldBase(ha)||!fieldBase(hb);
  // Generic id ↔ named foreign key needs strong overlap to avoid accidental joins.
- const qualified=matches>=2&&(generic?coverage>=0.8:coverage>=0.05);
+ const idJoin=isIdField(ha)&&isIdField(hb);
+ const qualified=matches>=2&&(idJoin?(generic?coverage>=0.8:coverage>=0.05):coverage>=0.5);
  return {matches,coverage,qualified,index};
 };
 const descriptiveFields=(d:Dataset,key:string)=>d.headers.filter(h=>h!==key&&!isIdField(h)&&(
