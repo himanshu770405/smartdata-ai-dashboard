@@ -163,6 +163,7 @@ app.post("/api/upload", upload.array("files", MAX_FILES), async (req, res) => {
     });
     jobId = job.id;
     const responseFiles = [];
+    const responseDatasets = [];
     const datasets = [];
     let processed = 0;
     for (const file of files) {
@@ -181,6 +182,7 @@ app.post("/api/upload", upload.array("files", MAX_FILES), async (req, res) => {
         if (part.extractedFrom) await storeFile(partPath, part.buffer, "application/octet-stream");
         const parsedSheets = await parseOne(part.name, part.buffer);
         for (const sheet of parsedSheets) {
+          responseDatasets.push({ name: part.name, sheetName: sheet.datasetName === part.name ? null : sheet.datasetName, rows: sheet.rows || [], headers: sheet.columns || [] });
           datasets.push({
             job_id: jobId, file_id: fileRow.id, dataset_name: part.name,
             sheet_name: sheet.datasetName === part.name ? null : sheet.datasetName,
@@ -206,14 +208,6 @@ app.post("/api/upload", upload.array("files", MAX_FILES), async (req, res) => {
     await supabaseRequest(`processing_jobs?id=eq.${jobId}`, {
       method: "PATCH", body: JSON.stringify({ status: "completed", progress: 100 })
     });
-    const responseDatasets = [];
-    for (const file of files) {
-      const parts = await collectDatasets(file);
-      for (const part of parts) {
-        const sheets = await parseOne(part.name, part.buffer);
-        for (const sheet of sheets) responseDatasets.push({ name: part.name, sheetName: sheet.datasetName === part.name ? null : sheet.datasetName, rows: sheet.rows || [], headers: sheet.columns || [] });
-      }
-    }
     res.status(200).json({ ok: true, jobId, files: responseFiles, datasets: responseDatasets, message: "Files uploaded, ZIP archives extracted, and full datasets returned for analytics." });
   } catch (error) {
     if (jobId) {
