@@ -23,11 +23,24 @@ const isIdField=(h:string)=>/(^|[_\s-])(id|key|code|uuid|sku|zip|postal)([_\s-]|
 const fieldBase=(h:string)=>canonicalKey(h).replace(/[^a-z0-9]/g,'');
 const safeField=(h:string)=>norm(h).replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
 const joinCandidate=(left:string,right:string)=>{
+ if(!isIdField(left)||!isIdField(right))return false;
  const a=fieldBase(left),b=fieldBase(right);
- if(!a||a!==b)return false;
- // Prefer ID-to-ID matches. Never join an ID directly to a human-readable name.
- if(isIdField(left)||isIdField(right))return isIdField(left)&&isIdField(right);
- return norm(left)===norm(right);
+ // Match same semantic keys (product_id ↔ product_id), and allow a generic
+ // primary key (id) to match a named foreign key (product_id) only after
+ // value-overlap validation in joinStats().
+ return a===b||!a||!b;
+};
+const joinStats=(a:Dataset,b:Dataset,ha:string,hb:string)=>{
+ const index=new Map<string,Row[]>();
+ b.rows.forEach(r=>{const k=norm(r[hb]);if(k){const list=index.get(k)||[];list.push(r);index.set(k,list);}});
+ const av=new Set(a.rows.map(r=>norm(r[ha])).filter(Boolean));
+ const bv=new Set(index.keys());
+ let matches=0;av.forEach(v=>{if(bv.has(v))matches++;});
+ const coverage=matches/Math.max(1,Math.min(av.size,bv.size));
+ const generic=!fieldBase(ha)||!fieldBase(hb);
+ // Generic id ↔ named foreign key needs strong overlap to avoid accidental joins.
+ const qualified=matches>=2&&(generic?coverage>=0.8:coverage>=0.05);
+ return {matches,coverage,qualified,index};
 };
 const descriptiveFields=(d:Dataset,key:string)=>d.headers.filter(h=>h!==key&&!isIdField(h)&&(
  isLabelField(h)||/(description|type|status|city|state|country|region|category|brand|model|unit|address)/i.test(h)
@@ -110,27 +123,29 @@ export function SmartDataAIDashboard(){
  const active=datasets.find(d=>d.id===activeId)||datasets[0];const rows=active?.rows||[];const headers=active?.headers||[];
  const dateCol=headers.find(h=>/date|time|timestamp|created|updated|approved|delivered|purchase/i.test(h));
  const relatedRows=useMemo(()=>{
+  const joins=datasets.filter(d=>d.id!==active?.id).flatMap(other=>{
+   const pairs:{left:string;right:string;other:Dataset;index:Map<string,Row[]>}[]=[];
+   headers.forEach(left=>other.headers.forEach(right=>{
+    if(!joinCandidate(left,right))return;
+    const stats=joinStats(active||({rows,headers} as Dataset),other,left,right);
+    if(stats.qualified)pairs.push({left,right,other,index:stats.index});
+   }));
+   return pairs;
+  });
   return rows.map(row=>{
    const out:Row={...row};
-   datasets.filter(d=>d.id!==active?.id).forEach(other=>{
-    headers.forEach(left=>{
-     other.headers.forEach(right=>{
-      if(!joinCandidate(left,right))return;
-      const key=norm(row[left]);if(!key)return;
-      const matches=other.rows.filter(or=>norm(or[right])===key);
-      if(!matches.length)return;
-      const base=fieldBase(left)||safeField(left);
-      const fields=descriptiveFields(other,right);
-      fields.forEach(label=>{
-       const values=Array.from(new Set(matches.map(m=>String(m[label]??'').trim()).filter(Boolean)));
-       if(!values.length)return;
-       const labelSafe=safeField(label);
-       const outputName=(labelSafe.startsWith(base+'_')||labelSafe===base)?labelSafe:(base+'_'+labelSafe);
-       const existing=out[outputName];
-       const combined=Array.from(new Set([...(existing!==undefined&&existing!==''?[String(existing)]:[]),...values]));
-       out[outputName]=combined.join(' / ');
-      });
-     });
+   joins.forEach(({left,right,other,index})=>{
+    const key=norm(row[left]);if(!key)return;
+    const matches=index.get(key)||[];if(!matches.length)return;
+    const rawBase=fieldBase(left)||fieldBase(right)||safeField(right).replace(/(^|_)id$/,'')||'related';
+    const base=rawBase||'related';
+    descriptiveFields(other,right).forEach(label=>{
+     const values=Array.from(new Set(matches.map(m=>String(m[label]??'').trim()).filter(Boolean)));
+     if(!values.length)return;
+     const labelSafe=safeField(label);
+     const outputName=labelSafe.startsWith(base+'_')?labelSafe:base+'_'+labelSafe;
+     const combined=Array.from(new Set([...(out[outputName]!==undefined&&out[outputName]!==''?[String(out[outputName])]:[]),...values]));
+     out[outputName]=combined.join(' / ');
     });
    });
    return out;
@@ -147,19 +162,17 @@ export function SmartDataAIDashboard(){
  const uniq=(col?:string)=>col?new Set(rows.map(r=>norm(r[col])).filter(Boolean)).size:0;
  const visible=relatedRows.filter(r=>!query||displayHeaders.some(h=>String((r as any)[h]??'').toLowerCase().includes(query.toLowerCase())));
  const relationships=useMemo(()=>{
-  const found:{a:string;b:string;key:string;matches:number}[]=[];
+  const found:{a:string;b:string;key:string;matches:number;coverage:number}[]=[];
   for(let i=0;i<datasets.length;i++)for(let j=i+1;j<datasets.length;j++){
    const a=datasets[i],b=datasets[j];
    a.headers.forEach(ha=>b.headers.forEach(hb=>{
     if(!joinCandidate(ha,hb))return;
-    const av=new Set(a.rows.map(r=>norm(r[ha])).filter(Boolean));const bv=new Set(b.rows.map(r=>norm(r[hb])).filter(Boolean));
-    let m=0;av.forEach(v=>{if(bv.has(v))m++;});
-    const denominator=Math.max(1,Math.min(av.size,bv.size));const coverage=m/denominator;
-    if(m>=1&&coverage>=0.05)found.push({a:a.name,b:b.name,key:ha+' ↔ '+hb,matches:m});
+    const stats=joinStats(a,b,ha,hb);
+    if(stats.qualified)found.push({a:a.name,b:b.name,key:ha+' ↔ '+hb,matches:stats.matches,coverage:stats.coverage});
    }));
   }
   const seen=new Set<string>();
-  return found.sort((a,b)=>b.matches-a.matches).filter(x=>{const k=[x.a,x.b,x.key].join('|');if(seen.has(k))return false;seen.add(k);return true;});
+  return found.sort((a,b)=>b.coverage-a.coverage||b.matches-a.matches).filter(x=>{const k=[x.a,x.b,x.key].join('|');if(seen.has(k))return false;seen.add(k);return true;});
  },[datasets]);
  const upload=async(e:React.ChangeEvent<HTMLInputElement>)=>{
   const selected=Array.from(e.target.files||[]);if(!selected.length)return;setBusy(true);setNotice('Scanning '+selected.length+' upload(s), extracting archives and cleaning tables…');
@@ -200,7 +213,7 @@ export function SmartDataAIDashboard(){
  {!datasets.length?<div className="empty"><div style={{fontSize:34}}>▤</div><h2>Your analytics workspace is ready</h2><p>Upload a dataset or ZIP containing multiple CSV, Excel, ODS, JSON or TSV files. SmartData AI scans every supported file and worksheet, cleans the rows, detects matching columns between files and builds charts from the fields it finds. No demo numbers are shown.</p><label className="btn primary">＋ Choose dataset<input type="file" multiple accept=".zip,.csv,.tsv,.txt,.xlsx,.xls,.xlsm,.ods,.json,.jsonl" onChange={upload} style={{display:'none'}}/></label></div>:
  <>
  {datasets.length>1&&<div className="chips">{datasets.map(d=><button key={d.id} className={'chip '+(active?.id===d.id?'sel':'')} onClick={()=>{setActiveId(d.id);setMetric('');}}>{d.name} · {fmt(d.rows.length)} rows</button>)}</div>}
- {section==='Data relationships'?<div className="panel"><div className="paneltitle"><div><b>Detected cross-file relationships</b><small>Shared columns and overlapping values</small></div><span className="pill">{relationships.length} links</span></div>{relationships.length?relationships.map((r,i)=><div className="rel" key={i}><div><b>{r.a}</b><small>Dataset A</small></div><div className="match">↔ {r.matches} matching values<small>Key: {r.key}</small></div><div><b>{r.b}</b><small>Dataset B</small></div></div>):<p className="muted">No strong links found. A relationship appears only when two files share a column and at least two non-empty values match.</p>}</div>:
+ {section==='Data relationships'?<div className="panel"><div className="paneltitle"><div><b>Detected cross-file relationships</b><small>Shared columns and overlapping values</small></div><span className="pill">{relationships.length} links</span></div>{relationships.length?relationships.map((r,i)=><div className="rel" key={i}><div><b>{r.a}</b><small>Dataset A</small></div><div className="match">↔ {r.matches} matching values<small>Key: {r.key}</small></div><div><b>{r.b}</b><small>Dataset B</small></div></div>):<p className="muted">No strong links found. Relationships are confirmed using matching ID values: same-key joins need at least 2 overlaps; generic ID-to-foreign-key joins need at least 80% overlap.</p>}</div>:
  section==='Data quality'?<div className="panel"><div className="paneltitle"><div><b>Cleaning report · {active?.name}</b><small>Missing values are flagged, not silently filled</small></div><span className="pill">Cleaned</span></div><div className="kpis"><div className="card"><div className="kl">INPUT ROWS</div><div className="kv">{fmt(active?.input ?? 0)}</div></div><div className="card"><div className="kl">BLANK ROWS REMOVED</div><div className="kv">{fmt(active?.blank ?? 0)}</div></div><div className="card"><div className="kl">DUPLICATES REMOVED</div><div className="kv">{fmt(active?.duplicates ?? 0)}</div></div><div className="card"><div className="kl">MISSING CELLS FLAGGED</div><div className="kv">{fmt(active?.missing ?? 0)}</div></div></div>{headers.map(h=>{const p=Math.round(rows.filter(r=>r[h]!==''&&r[h]!=null).length/Math.max(1,rows.length)*100);return <div className="quality" key={h}><span>{h}</span><b>{p}%</b><div className="qbar"><i style={{width:p+'%'}}/></div></div>})}<p className="muted">Exact duplicate rows and fully blank rows are removed. Missing cells and original columns are retained for review.</p></div>:
  <>
  <div className="kpis"><div className="card"><div className="kl">TOTAL {measure?measure.toUpperCase():'NUMERIC VALUE'}</div><div className="kv">{measure?fmt(total):'—'}</div><div className="ks">Calculated from current dataset</div></div><div className="card"><div className="kl">CLEAN RECORDS</div><div className="kv">{fmt(rows.length)}</div><div className="ks">After blank and duplicate cleanup</div></div><div className="card"><div className="kl">UNIQUE {customer?'CUSTOMERS':item?'ITEMS':'VALUES'}</div><div className="kv">{fmt(uniq(customer||item||catCols[0]))}</div><div className="ks">Distinct non-empty values</div></div><div className="card"><div className="kl">DATA FIELDS</div><div className="kv">{headers.length}</div><div className="ks">Detected columns</div></div></div>
