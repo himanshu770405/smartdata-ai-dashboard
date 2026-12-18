@@ -86,7 +86,7 @@ async function storeFile(path, buffer, contentType) {
 function previewCsv(buffer) {
   const rows = parseCsv(buffer, {
     bom: true, columns: true, skip_empty_lines: true, relax_column_count: true,
-    to: 51, skip_records_with_error: true
+    skip_records_with_error: true
   });
   return { rows, columns: rows.length ? Object.keys(rows[0]) : [], preview: rows.slice(0, 50) };
 }
@@ -99,6 +99,7 @@ function parseWorkbook(buffer) {
       datasetName: sheetName,
       rowCount: rows.length,
       columns: rows.length ? Object.keys(rows[0]) : [],
+      rows,
       preview: rows.slice(0, 50)
     };
   });
@@ -107,7 +108,7 @@ async function parseOne(name, buffer) {
   const ext = extOf(name);
   if (["csv", "tsv", "txt"].includes(ext)) {
     const result = previewCsv(buffer);
-    return [{ datasetName: name, rowCount: result.rows.length, columns: result.columns, preview: result.preview }];
+    return [{ datasetName: name, rowCount: result.rows.length, columns: result.columns, rows: result.rows, preview: result.preview }];
   }
   if (["xlsx", "xls", "xlsm", "ods"].includes(ext)) return parseWorkbook(buffer);
   if (["json", "jsonl"].includes(ext)) {
@@ -118,7 +119,7 @@ async function parseOne(name, buffer) {
       rows = Array.isArray(value) ? value.slice(0, 51) : [value];
     }
     const columns = rows.length && rows[0] && typeof rows[0] === "object" ? Object.keys(rows[0]) : [];
-    return [{ datasetName: name, rowCount: rows.length, columns, preview: rows.slice(0, 50) }];
+    return [{ datasetName: name, rowCount: rows.length, columns, rows, preview: rows.slice(0, 50) }];
   }
   throw new Error(`Unsupported file type: .${ext}`);
 }
@@ -205,7 +206,15 @@ app.post("/api/upload", upload.array("files", MAX_FILES), async (req, res) => {
     await supabaseRequest(`processing_jobs?id=eq.${jobId}`, {
       method: "PATCH", body: JSON.stringify({ status: "completed", progress: 100 })
     });
-    res.status(200).json({ ok: true, jobId, files: responseFiles, datasets: datasets.length, message: "Files uploaded, ZIP archives extracted, and dataset previews stored." });
+    const responseDatasets = [];
+    for (const file of files) {
+      const parts = await collectDatasets(file);
+      for (const part of parts) {
+        const sheets = await parseOne(part.name, part.buffer);
+        for (const sheet of sheets) responseDatasets.push({ name: part.name, sheetName: sheet.datasetName === part.name ? null : sheet.datasetName, rows: sheet.rows || [], headers: sheet.columns || [] });
+      }
+    }
+    res.status(200).json({ ok: true, jobId, files: responseFiles, datasets: responseDatasets, message: "Files uploaded, ZIP archives extracted, and full datasets returned for analytics." });
   } catch (error) {
     if (jobId) {
       try { await supabaseRequest(`processing_jobs?id=eq.${jobId}`, { method: "PATCH", body: JSON.stringify({ status: "failed", error_message: String(error.message).slice(0, 1000) }) }); } catch {}
