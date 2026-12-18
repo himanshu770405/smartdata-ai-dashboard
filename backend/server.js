@@ -153,14 +153,14 @@ app.get("/api/status", (_req, res) => res.json({
 app.post("/api/upload", upload.array("files", MAX_FILES), async (req, res) => {
   let jobId;
   try {
-    assertConfig();
+    const persistenceEnabled = configured();
     const files = req.files || [];
     if (!files.length) return res.status(400).json({ error: "Select at least one file using the files field." });
     const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
-    const [job] = await supabaseRequest("processing_jobs", {
+    const [job] = persistenceEnabled ? await supabaseRequest("processing_jobs", {
       method: "POST",
       body: JSON.stringify([{ status: "extracting", original_file_count: files.length, total_bytes: totalBytes, progress: 5 }])
-    });
+    }) : [{ id: randomUUID() }];
     jobId = job.id;
     const responseFiles = [];
     const responseDatasets = [];
@@ -168,22 +168,25 @@ app.post("/api/upload", upload.array("files", MAX_FILES), async (req, res) => {
     let processed = 0;
     for (const file of files) {
       const originalPath = `${jobId}/original/${randomUUID()}-${safeName(file.originalname)}`;
-      await storeFile(originalPath, file.buffer, file.mimetype);
-      const [fileRow] = await supabaseRequest("uploaded_files", {
-        method: "POST",
-        body: JSON.stringify([{
-          job_id: jobId, original_name: file.originalname, storage_path: originalPath,
-          file_type: extOf(file.originalname), size_bytes: file.size, status: "extracting"
-        }])
-      });
+      let fileRow = { id: null };
+      if (persistenceEnabled) {
+        await storeFile(originalPath, file.buffer, file.mimetype);
+        [fileRow] = await supabaseRequest("uploaded_files", {
+          method: "POST",
+          body: JSON.stringify([{
+            job_id: jobId, original_name: file.originalname, storage_path: originalPath,
+            file_type: extOf(file.originalname), size_bytes: file.size, status: "extracting"
+          }])
+        });
+      }
       const parts = await collectDatasets(file);
       for (const part of parts) {
         const partPath = `${jobId}/extracted/${randomUUID()}-${safeName(part.name)}`;
-        if (part.extractedFrom) await storeFile(partPath, part.buffer, "application/octet-stream");
+        if (persistenceEnabled && part.extractedFrom) await storeFile(partPath, part.buffer, "application/octet-stream");
         const parsedSheets = await parseOne(part.name, part.buffer);
         for (const sheet of parsedSheets) {
           responseDatasets.push({ name: part.name, sheetName: sheet.datasetName === part.name ? null : sheet.datasetName, rows: sheet.rows || [], headers: sheet.columns || [] });
-          datasets.push({
+          if (persistenceEnabled) datasets.push({
             job_id: jobId, file_id: fileRow.id, dataset_name: part.name,
             sheet_name: sheet.datasetName === part.name ? null : sheet.datasetName,
             row_count: sheet.rowCount, column_count: sheet.columns.length,
@@ -191,26 +194,26 @@ app.post("/api/upload", upload.array("files", MAX_FILES), async (req, res) => {
           });
         }
       }
-      await supabaseRequest(`uploaded_files?id=eq.${fileRow.id}`, {
+      if (persistenceEnabled) await supabaseRequest(`uploaded_files?id=eq.${fileRow.id}`, {
         method: "PATCH", body: JSON.stringify({ status: "ready" })
       });
       responseFiles.push({ name: file.originalname, bytes: file.size, extractedDatasets: parts.length });
       processed++;
-      await supabaseRequest(`processing_jobs?id=eq.${jobId}`, {
+      if (persistenceEnabled) await supabaseRequest(`processing_jobs?id=eq.${jobId}`, {
         method: "PATCH", body: JSON.stringify({ processed_file_count: processed, progress: Math.min(90, 10 + Math.round(processed / files.length * 80)) })
       });
     }
-    if (datasets.length) {
+    if (persistenceEnabled && datasets.length) {
       for (let i = 0; i < datasets.length; i += 100) {
         await supabaseRequest("datasets", { method: "POST", body: JSON.stringify(datasets.slice(i, i + 100)) });
       }
     }
-    await supabaseRequest(`processing_jobs?id=eq.${jobId}`, {
+    if (persistenceEnabled) await supabaseRequest(`processing_jobs?id=eq.${jobId}`, {
       method: "PATCH", body: JSON.stringify({ status: "completed", progress: 100 })
     });
-    res.status(200).json({ ok: true, jobId, files: responseFiles, datasets: responseDatasets, message: "Files uploaded, ZIP archives extracted, and full datasets returned for analytics." });
+    res.status(200).json({ ok: true, jobId, persistenceEnabled, files: responseFiles, datasets: responseDatasets, message: persistenceEnabled ? "Files uploaded, extracted, parsed, and saved to Supabase." : "Files extracted and parsed by backend. Add Supabase server credentials to enable persistent storage." });
   } catch (error) {
-    if (jobId) {
+    if (jobId && configured()) {
       try { await supabaseRequest(`processing_jobs?id=eq.${jobId}`, { method: "PATCH", body: JSON.stringify({ status: "failed", error_message: String(error.message).slice(0, 1000) }) }); } catch {}
     }
     res.status(error.status || 500).json({ error: error.message || "Upload processing failed", jobId: jobId || null });
