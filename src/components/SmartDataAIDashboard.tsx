@@ -19,6 +19,19 @@ const loadWorkspace=async():Promise<Dataset[]>=>{if(typeof indexedDB==='undefine
 const canonicalKey=(h:string)=>norm(h).replace(/[^a-z0-9]/g,'').replace(/(foreignkey|primarykey)$/,'').replace(/(id|name|title|label)$/,'').replace(/^(fk|pk)/,'');
 const isLabelField=(h:string)=>{const k=norm(h).replace(/[^a-z0-9]+/g,'_');return /(^|_)(name|title|label|city|state|country|category|description|email)$/.test(k)||/(name|title|city|state|country)$/.test(k);};
 const labelFor=(column:string,fields:string[])=>fields.find(h=>h!==column&&canonicalKey(h)===canonicalKey(column)&&isLabelField(h))||fields.find(h=>h===canonicalKey(column)+'_name')||column;
+const isIdField=(h:string)=>/(^|[_\s-])(id|key|code|uuid|sku|zip|postal)([_\s-]|$)/i.test(h)||/(id|_key|_code|_uuid|_sku)$/i.test(h);
+const fieldBase=(h:string)=>canonicalKey(h).replace(/[^a-z0-9]/g,'');
+const safeField=(h:string)=>norm(h).replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
+const joinCandidate=(left:string,right:string)=>{
+ const a=fieldBase(left),b=fieldBase(right);
+ if(!a||a!==b)return false;
+ // Prefer ID-to-ID matches. Never join an ID directly to a human-readable name.
+ if(isIdField(left)||isIdField(right))return isIdField(left)&&isIdField(right);
+ return norm(left)===norm(right);
+};
+const descriptiveFields=(d:Dataset,key:string)=>d.headers.filter(h=>h!==key&&!isIdField(h)&&(
+ isLabelField(h)||/(description|type|status|city|state|country|region|category|brand|model|unit|address)/i.test(h)
+));
 
 const clean = (input:Row[], name:string):Dataset => {
   const originalCount=input.length;
@@ -96,25 +109,57 @@ export function SmartDataAIDashboard(){
 
  const active=datasets.find(d=>d.id===activeId)||datasets[0];const rows=active?.rows||[];const headers=active?.headers||[];
  const dateCol=headers.find(h=>/date|time|timestamp|created|updated|approved|delivered|purchase/i.test(h));
- const relatedRows=useMemo(()=>rows.map(row=>{const out:any={...row};datasets.filter(d=>d.id!==active?.id).forEach(other=>{const pairs:{left:string;right:string}[]=[];headers.forEach(left=>other.headers.forEach(right=>{const a=canonicalKey(left),b=canonicalKey(right);if(a&&a===b&&(norm(left)===norm(right)||/id$/i.test(left)||/id$/i.test(right)))pairs.push({left,right});}));pairs.forEach(({left,right})=>{const lookup=new Map<string,any>();other.rows.forEach(or=>{const key=norm(or[right]);if(key&&!lookup.has(key))lookup.set(key,or);});const match=lookup.get(norm(row[left]));if(!match)return;const base=canonicalKey(left)||other.name.toLowerCase().replace(/[^a-z0-9]+/g,'_');other.headers.filter(h=>h!==right&&isLabelField(h)).forEach(label=>{const v=match[label];if(v!==''&&v!=null)out[base+'_'+label]=v;});const named=other.headers.find(h=>h!==right&&isLabelField(h)&&/(name|title|label)$/i.test(norm(h).replace(/[^a-z0-9]+/g,'_')));const place=other.headers.filter(h=>h!==right&&/(city|state|country)$/i.test(h)).map(h=>String(match[h]??'').trim()).filter(Boolean);if(named&&match[named])out[base+'_name']=match[named];else if(place.length)out[base+'_name']=place.join(', ');});});return out;}),[rows,datasets,active?.id,headers]);
+ const relatedRows=useMemo(()=>{
+  return rows.map(row=>{
+   const out:Row={...row};
+   datasets.filter(d=>d.id!==active?.id).forEach(other=>{
+    headers.forEach(left=>{
+     other.headers.forEach(right=>{
+      if(!joinCandidate(left,right))return;
+      const key=norm(row[left]);if(!key)return;
+      const matches=other.rows.filter(or=>norm(or[right])===key);
+      if(!matches.length)return;
+      const base=fieldBase(left)||safeField(left);
+      const fields=descriptiveFields(other,right);
+      fields.forEach(label=>{
+       const values=Array.from(new Set(matches.map(m=>String(m[label]??'').trim()).filter(Boolean)));
+       if(!values.length)return;
+       const labelSafe=safeField(label);
+       const outputName=(labelSafe.startsWith(base+'_')||labelSafe===base)?labelSafe:(base+'_'+labelSafe);
+       const existing=out[outputName];
+       const combined=Array.from(new Set([...(existing!==undefined&&existing!==''?[String(existing)]:[]),...values]));
+       out[outputName]=combined.join(' / ');
+      });
+     });
+    });
+   });
+   return out;
+  });
+ },[rows,datasets,active?.id,headers]);
  const displayHeaders=useMemo(()=>[...headers,...Array.from(new Set(relatedRows.flatMap(r=>Object.keys(r).filter(k=>!headers.includes(k)))))],[relatedRows,headers]);
  const displayValue=(r:Row,h:string)=>{const v=(r as any)[h];if(v!==undefined&&v!==null&&v!=='')return v;const alt=h.replace(/_id$/i,'_name');return (r as any)[alt]??r[h];};
  const timeFilteredRows=useMemo(()=>{if(!dateCol||grain==='all')return relatedRows;const parsed=relatedRows.map(r=>({r,t:new Date(String(r[dateCol]))})).filter(x=>!Number.isNaN(x.t.getTime()));if(!parsed.length)return relatedRows;const latest=Math.max(...parsed.map(x=>x.t.getTime()));const edge=new Date(latest);if(grain==='week')edge.setDate(edge.getDate()-7);else if(grain==='month')edge.setDate(edge.getDate()-30);else if(grain==='quarter')edge.setDate(edge.getDate()-90);else if(grain==='year')edge.setDate(edge.getDate()-365);return parsed.filter(x=>x.t>=edge).map(x=>x.r);},[relatedRows,dateCol,grain]);
- const numericCols=useMemo(()=>headers.filter(h=>{const a=rows.filter(r=>r[h]!=='');return a.length>0&&a.filter(r=>num(r[h])!==null).length/a.length>=.75;}),[headers,rows]);
- const catCols=useMemo(()=>headers.filter(h=>!numericCols.includes(h)&&new Set(rows.map(r=>norm(r[h])).filter(Boolean)).size>1),[headers,rows,numericCols]);
+ const numericCols=useMemo(()=>displayHeaders.filter(h=>{const a=relatedRows.filter(r=>(r as any)[h]!==''&&(r as any)[h]!=null);return a.length>0&&a.filter(r=>num((r as any)[h])!==null).length/a.length>=.75;}),[displayHeaders,relatedRows]);
+ const catCols=useMemo(()=>displayHeaders.filter(h=>!numericCols.includes(h)&&new Set(relatedRows.map(r=>norm((r as any)[h])).filter(Boolean)).size>1),[displayHeaders,relatedRows,numericCols]);
  const measure=metric&&numericCols.includes(metric)?metric:numericCols.find(h=>/revenue|sales|amount|total|price|cost|profit|value|spend|click|view|session/i.test(h))||numericCols[0]||'';
  const total=measure?timeFilteredRows.reduce((s,r)=>s+(num(r[measure])||0),0):0;
- const customer=headers.find(h=>/customer|client|user|visitor/i.test(h));const item=headers.find(h=>/product|item|sku|category|service/i.test(h));
+ const customer=displayHeaders.find(h=>/customer.*(name|label)|client.*(name|label)|user.*(name|label)/i.test(h))||headers.find(h=>/customer|client|user|visitor/i.test(h));const item=displayHeaders.find(h=>/(product|item|sku|category|service).*(name|title|label)/i.test(h))||headers.find(h=>/product|item|sku|category|service/i.test(h));
  const uniq=(col?:string)=>col?new Set(rows.map(r=>norm(r[col])).filter(Boolean)).size:0;
  const visible=relatedRows.filter(r=>!query||displayHeaders.some(h=>String((r as any)[h]??'').toLowerCase().includes(query.toLowerCase())));
  const relationships=useMemo(()=>{
   const found:{a:string;b:string;key:string;matches:number}[]=[];
   for(let i=0;i<datasets.length;i++)for(let j=i+1;j<datasets.length;j++){
    const a=datasets[i],b=datasets[j];
-   a.headers.forEach(ha=>b.headers.forEach(hb=>{if(canonicalKey(ha)!==canonicalKey(hb))return;
-    const av=new Set(a.rows.map(r=>norm(r[ha])).filter(Boolean));const bv=new Set(b.rows.map(r=>norm(r[hb])).filter(Boolean));let m=0;av.forEach(v=>{if(bv.has(v))m++;});const denominator=Math.max(1,Math.min(av.size,bv.size));if(m>=2&&m/denominator>=0.1)found.push({a:a.name,b:b.name,key:ha+' ↔ '+hb,matches:m});
+   a.headers.forEach(ha=>b.headers.forEach(hb=>{
+    if(!joinCandidate(ha,hb))return;
+    const av=new Set(a.rows.map(r=>norm(r[ha])).filter(Boolean));const bv=new Set(b.rows.map(r=>norm(r[hb])).filter(Boolean));
+    let m=0;av.forEach(v=>{if(bv.has(v))m++;});
+    const denominator=Math.max(1,Math.min(av.size,bv.size));const coverage=m/denominator;
+    if(m>=1&&coverage>=0.05)found.push({a:a.name,b:b.name,key:ha+' ↔ '+hb,matches:m});
    }));
-  }return found.sort((a,b)=>b.matches-a.matches);
+  }
+  const seen=new Set<string>();
+  return found.sort((a,b)=>b.matches-a.matches).filter(x=>{const k=[x.a,x.b,x.key].join('|');if(seen.has(k))return false;seen.add(k);return true;});
  },[datasets]);
  const upload=async(e:React.ChangeEvent<HTMLInputElement>)=>{
   const selected=Array.from(e.target.files||[]);if(!selected.length)return;setBusy(true);setNotice('Scanning '+selected.length+' upload(s), extracting archives and cleaning tables…');
@@ -144,7 +189,7 @@ export function SmartDataAIDashboard(){
   finally{setBusy(false);e.target.value='';}
  };
  const exportCsv=()=>{if(!active)return;const csv=[displayHeaders.map(h=>'"'+h.replace(/"/g,'""')+'"').join(','),...visible.map(r=>displayHeaders.map(h=>'"'+String(displayValue(r,h)??'').replace(/"/g,'""')+'"').join(','))].join('\r\n');const url=URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='smartdata-cleaned.csv';a.click();URL.revokeObjectURL(url);};
- const distribution=(col:string)=>{const map=new Map<string,number>();const label=labelFor(col,displayHeaders);timeFilteredRows.forEach(r=>{const k=String((r as any)[label]??r[col]??'').trim()||'(blank)';map.set(k,(map.get(k)||0)+(measure?(num(r[measure])||0):1));});return [...map.entries()].sort((a,b)=>rankMode==='top'?b[1]-a[1]:a[1]-b[1]).slice(0,Number(rankCount));};
+ const distribution=(col:string)=>{const map=new Map<string,number>();timeFilteredRows.forEach(r=>{const k=String((r as any)[col]??'').trim()||'(blank)';map.set(k,(map.get(k)||0)+(measure?(num((r as any)[measure])||0):1));});return [...map.entries()].sort((a,b)=>rankMode==='top'?b[1]-a[1]:a[1]-b[1]).slice(0,Number(rankCount));};
  const trendData=useMemo(()=>{if(!dateCol||!measure)return {labels:[] as string[],values:[] as number[]};const buckets=new Map<string,number>();timeFilteredRows.forEach(r=>{const d=new Date(String(r[dateCol]));if(Number.isNaN(d.getTime()))return;let key='';if(trendGrain==='week'){const x=new Date(d);x.setDate(x.getDate()-((x.getDay()+6)%7));key=x.toISOString().slice(0,10);}else if(trendGrain==='year')key=String(d.getFullYear());else key=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');buckets.set(key,(buckets.get(key)||0)+(num(r[measure])||0));});const sorted=[...buckets.entries()].sort((a,b)=>a[0].localeCompare(b[0]));return {labels:sorted.map(x=>x[0]),values:sorted.map(x=>x[1])};},[timeFilteredRows,dateCol,measure,trendGrain]);
  const nav=['Overview','Analytics','Data explorer','Data relationships','Data quality'];
  const rankRows=useMemo(()=>{if(!measure)return [];const map=new Map<string,number>();const entityCol=item||customer||'';const labelCol=entityCol?labelFor(entityCol,displayHeaders):'';timeFilteredRows.forEach(r=>{const k=String((r as any)[labelCol]??r[entityCol]??'Unlabelled');map.set(k,(map.get(k)||0)+(num(r[measure])||0));});return [...map.entries()].sort((a,b)=>rankMode==='top'?b[1]-a[1]:a[1]-b[1]).slice(0,Number(rankCount));},[timeFilteredRows,measure,item,customer,rankMode,rankCount,displayHeaders]);
