@@ -1,5 +1,6 @@
 import { DuckDBInstance } from "@duckdb/node-api";
 import yauzl from "yauzl";
+import { parse as csvStream } from "csv-parse";
 import { createReadStream, createWriteStream } from "node:fs";
 import { readFile, writeFile, mkdir, unlink, open } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
@@ -62,10 +63,54 @@ async function connection(dbPath,dir){
 const query=async(c,sql)=>(await c.runAndReadAll(sql)).getRowObjectsJson();
 const count=async(c,sql)=>number((await query(c,sql))[0]?.n);
 const compactMeta=d=>({id:d.id,name:d.name});
-async function csvSource(path,format){
- const fh=await open(path,"r");const b=Buffer.alloc(4);await fh.read(b,0,4,0);await fh.close();const enc=b[0]===0xff&&b[1]===0xfe||b[0]===0xfe&&b[1]===0xff?", encoding='utf-16'":"";
- const opts="header=true, all_varchar=true, auto_detect=true, sample_size=20480, null_padding=true, parallel=false, strict_mode=false, maximum_line_size=16777216"+(format==="tsv"?", delim='\t'":"")+enc;
+async function sniffCsv(path,format){
+ const fh=await open(path,"r");const b=Buffer.alloc(65536),{bytesRead}=await fh.read(b,0,b.length,0);await fh.close();
+ const utf16=b[0]===255&&b[1]===254||b[0]===254&&b[1]===255,be=b[0]===254&&b[1]===255;
+ let probe=b.subarray(0,bytesRead);if(be){probe=Buffer.from(probe.subarray(0,probe.length-probe.length%2));probe.swap16();}
+ const sample=probe.toString(utf16?"utf16le":"utf8"),candidates=[",",";","\t","|"],counts=new Map(candidates.map(k=>[k,0]));let quoted=false;
+ for(let i=0;i<sample.length;i++){const ch=sample[i];if(ch==='"'){if(quoted&&sample[i+1]==='"'){i++;continue;}quoted=!quoted;}else if(!quoted){if(ch==="\r"||ch==="\n")break;if(counts.has(ch))counts.set(ch,counts.get(ch)+1);}}
+ return {delimiter:format==="tsv"?"\t":candidates.sort((a,b)=>counts.get(b)-counts.get(a))[0],utf16,be};
+}
+async function csvSource(path,format,compat=false){
+ const {delimiter,utf16}=await sniffCsv(path,format),enc=utf16?", encoding='utf-16'":"";
+ const opts="header=true, all_varchar=true, auto_detect=true, sample_size=20480, parallel=false, maximum_line_size=16777216, delim="+qs(delimiter)+", "+(compat?"null_padding=true, strict_mode=false":"null_padding=false, strict_mode=true")+enc;
  return "read_csv("+qs(path)+", "+opts+")";
+}
+const resourceError=e=>/out of memory|memory limit|disk space|no space|permission denied|temp directory|exceeds|empty|column count|limit reached/i.test(String(e?.message||e));
+export function friendlyError(e,format=""){
+ const m=String(e?.message||e||"");
+ if(/session expired|job expired|not found|server busy|upload batch|select at least|unsupported file|no usable datasets|no usable tables|empty sheet|table is empty|worksheet is empty|analysis table limit|spreadsheet.*limit|expanded zip limit|nested zip depth|zip entries|encrypted zip|exceeds|too many data entries|limit reached|column count/i.test(m)&&!/[\n\r]/.test(m)&&m.length<220&&!/\/tmp\//i.test(m))return m;
+ if(/out of memory|memory limit|disk space|no space|temp directory/i.test(m))return "The file exceeds the server's available processing resources. Split it into smaller files and retry.";
+ if(/^(csv|tsv|txt)$/.test(format)||/CSV Error|scanner|parallel reader|null_padding|CSV_RECORD|CSV_INVALID|CSV_QUOTE|invalid input.*csv/i.test(m))return "This table could not be read safely after compatibility retries. Check the delimiter, quoted fields and column counts, or export it as UTF-8 CSV. Other readable tables were kept.";
+ if(format==="zip"||/central directory|end of central|invalid zip|unexpected end of file|invalid signature|unsupported compression/i.test(m))return "The ZIP could not be fully opened. Check that it is a complete, unencrypted ZIP archive; readable tables were kept.";
+ if(format==="json"||format==="jsonl")return "This JSON table could not be read. Check its structure and try again.";
+ if(format==="parquet")return "This Parquet table could not be read. Export it as CSV and retry.";
+ if(/xlsx?|xlsm|ods/.test(format))return "This worksheet could not be read. Check the spreadsheet format or export it as CSV.";
+ if(/Supabase|cloud|storage/i.test(m))return "Cloud storage could not be confirmed. Processing may still be available.";
+ return "Processing could not finish safely. Please retry or split the file into smaller tables.";
+}
+async function csvCompatible(c,path,name,format,index,sourceIndex,dir,warnings,onProgress){
+ let first;
+ try{return await ingest(c,await csvSource(path,format),name,index,sourceIndex);}catch(e){if(resourceError(e))throw e;first=e;}
+ onProgress?.("Retrying a CSV with compatibility mode",48);
+ // Strict streaming parser: accept quoted multiline values and pad short rows, but never discard malformed records.
+ const tmp=join(dir,randomUUID()+".csv");
+ try{
+  const {delimiter,utf16,be}=await sniffCsv(path,format);
+  const decoder=new TextDecoder(utf16?(be?"utf-16be":"utf-16le"):"utf-8",{fatal:true});
+  const decode=new Transform({transform(chunk,_enc,cb){try{cb(null,decoder.decode(chunk,{stream:true}));}catch(e){cb(e);}},flush(cb){try{cb(null,decoder.decode());}catch(e){cb(e);}}});
+  let width=0;
+  const serializer=new Transform({writableObjectMode:true,transform(row,_enc,cb){try{
+   if(!width)width=row.length;
+   if(row.length>width)throw Error("CSV_RECORD_INCONSISTENT_FIELDS_LENGTH");
+   const values=Array.from({length:width},(_,i)=>String(row[i]??""));
+   cb(null,values.map(v=>'"'+v.replaceAll('"','""')+'"').join(",")+"\r\n");
+  }catch(e){cb(e);}}});
+  await pipeline(createReadStream(path),decode,csvStream({bom:true,delimiter,relax_column_count_less:true,skip_empty_lines:false,max_record_size:16*MiB}),serializer,createWriteStream(tmp,{mode:0o600,flags:"wx"}));
+  const t=await ingest(c,await csvSource(tmp,"csv",false),name,index,sourceIndex);
+  warnings.push(name+": imported using CSV compatibility mode. Quoted and multiline fields were preserved, short rows padded; no rows were skipped.");return t;
+ }catch(e){if(resourceError(e))throw e;throw Error(friendlyError(first,"csv"));}
+ finally{await unlink(tmp).catch(()=>{});}
 }
 async function ingest(c,source,name,tableIndex,sourceIndex){
  const raw="raw_"+tableIndex,table="data_"+tableIndex;
@@ -74,7 +119,7 @@ async function ingest(c,source,name,tableIndex,sourceIndex){
   const ds=await query(c,"DESCRIBE "+raw);
   const headers=ds.map(d=>String(d.column_name));
   if(!headers.length||headers.length>MAX_COLS)throw Error("Unsupported column count: "+headers.length);
-  const expr=headers.map(h=>textValue(qi(h))+" AS "+qi(h));
+  const expr=headers.map(h=>{const q=textValue(qi(h));return (isLabel(h)&&!isId(h)?"case when lower("+q+")='refferal' then 'Referral' else "+q+" end":q)+" AS "+qi(h);});
   const nonblank=headers.map(h=>textValue(qi(h))+" IS NOT NULL").join(" OR ");
   const input=await count(c,"SELECT count(*) n FROM "+raw);
   const nonblankCount=await count(c,"SELECT count(*) n FROM "+raw+" WHERE "+nonblank);
@@ -129,45 +174,68 @@ function viewSQL(d,tables,links){
  }
  return {sql:"SELECT "+cols.join(",")+" FROM "+d.table+" t0 "+joined.join(" "),headers:outHeaders};
 }
+const tokenPattern=(h,re)=>re.test(safeKey(h));
+const identifier=h=>isId(h)||postal(h)||tokenPattern(h,/(?:^|_)(?:id|ids|code|codes|postalcode|zipcode|postcode|pincode|serial|sku|uuid|guid|ean|upc|isbn|vin|phone|mobile|account_number|card_number|routing_number|identifier|sequence|sequential|index|row_number)(?:_|$)/)||/^(?:customer|product|order|seller|user|employee|account|invoice|transaction|item|record)(?:id|code|number|no)$/.test(safeKey(h));
+const coordField=h=>coordinate(h)||tokenPattern(h,/(?:^|_)(?:lat|lng|lon|latitude|longitude|x_coordinate|y_coordinate|coordinates)(?:_|$)/);
+const temporal=h=>dateField(h)||tokenPattern(h,/(?:^|_)(?:date|datetime|timestamp|year|month|week|day|dob|birthday)(?:_|$)/)&&!tokenPattern(h,/(?:^|_)(?:duration|count|quantity|days|elapsed|quantity|rate|monthly|yearly|per)(?:_|$)/);
+const nonadd=h=>tokenPattern(h,/(?:^|_)(?:rate|ratio|percentage|percent|pct|score|rating|age|installment|installments|length|lenght|width|height|weight|duration|average|avg|mean|median|price|temperature|balance|margin|growth|per|unit_cost|unit_price|distance|speed|days|months|years)(?:_|$)/);
+const additive=h=>tokenPattern(h,/(?:^|_)(?:sales|revenue|amount|total|profit|cost|expense|expenses|charge|charges|payment|payments|freight|quantity|qty|units|count|clicks|views|impressions|spend|income|tax|discount|volume|value)(?:_|$)/);
+const AGG_LABELS={sum:"Sum",avg:"Average",min:"Minimum",max:"Maximum",count:"Count of non-empty values",distinct:"Distinct non-empty values",rows:"Record count"};
+function fieldPolicy(h,numericRatio,dateRatio,zeroRatio,percentRatio){
+ const k=identifier(h)||zeroRatio>=.5?"identifier":temporal(h)||dateRatio>=.95?"date":coordField(h)?"coordinate":numericRatio>=.95&&!isLabel(h)?(nonadd(h)||percentRatio>0?"nonadditive":additive(h)?"additive":"numeric"):"text";
+ const numeric=["coordinate","nonadditive","additive","numeric"].includes(k);
+ const allowed=numeric?(k==="additive"?["sum","avg","min","max","count","distinct"]:["avg","min","max","count","distinct"]):["count","distinct"];
+ return {name:h,kind:k,allowed,defaultAggregation:k==="additive"?"sum":numeric?"avg":"count"};
+}
 async function profile(c,d){
- const headers=d.displayHeaders;
- const terms=[];
- for(let i=0;i<headers.length;i++){const h=headers[i],q=qi(h);terms.push("count("+q+") AS p"+i);if(!isId(h)&&!coordinate(h)&&!/date|time|year|month|day/i.test(h)&&!dateField(h)&&!isLabel(h))terms.push("count("+numeric(q)+") AS m"+i);}
+ const headers=d.displayHeaders,terms=[],sampleTerms=[];
+ for(let i=0;i<headers.length;i++){
+  const q=qi(headers[i]);terms.push("count("+q+") AS p"+i,"count("+numeric(q)+") AS m"+i);
+  sampleTerms.push("count("+q+") AS p"+i,"count(*) FILTER (WHERE regexp_matches("+q+",'^[0-9]{4}-[0-9]{2}-[0-9]{2}([ T].*)?$|^[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}$')) AS d"+i,"count(*) FILTER (WHERE regexp_matches("+q+",'^0[0-9]+$')) AS z"+i,"count(*) FILTER (WHERE contains("+q+",'%')) AS r"+i);
+ }
  const row=(await query(c,"SELECT "+terms.join(",")+" FROM "+d.view))[0]||{};
+ const sample=(await query(c,"SELECT "+sampleTerms.join(",")+" FROM (SELECT * FROM "+d.view+" LIMIT 1000) s"))[0]||{};
  const quality=headers.map((h,i)=>({name:h,present:number(row["p"+i]),missing:d.fullRowCount-number(row["p"+i])}));
- const metrics=headers.filter((h,i)=>row["m"+i]!=null&&number(row["p"+i])>0&&number(row["m"+i])/number(row["p"+i])>=.95);
- const dimensions=headers.filter(h=>!metrics.includes(h)&&!isId(h)&&!coordinate(h)&&!dateField(h)&&!/comment|note|description|address|email|date|time/i.test(h));
- const preferred=dimensions.filter(h=>isLabel(h));const groups=[...new Set([...preferred,...dimensions])];
- const dateColumn=headers.find(h=>/purchase.*(time|date)|order.*(purchase|created)/i.test(h))||headers.find(h=>dateField(h)||/date|time|timestamp/i.test(h))||"";
- return {quality,metrics,dimensions:groups,dateColumn};
+ const fieldTypes=headers.map((h,i)=>{const n=number(row["p"+i]),s=number(sample["p"+i]);return fieldPolicy(h,n?number(row["m"+i])/n:0,s?number(sample["d"+i])/s:0,s?number(sample["z"+i])/s:0,s?number(sample["r"+i])/s:0)});
+ const metrics=fieldTypes.map(f=>f.name);
+ const dimensions=fieldTypes.filter(f=>["text","identifier","date"].includes(f.kind)&&!/comment|note|description|address|email/i.test(f.name)).map(f=>f.name);
+ const autoDimensions=dimensions.filter(h=>fieldTypes.find(f=>f.name===h)?.kind==="text");
+ autoDimensions.sort((a,b)=>Number(isLabel(b))-Number(isLabel(a)));
+ const dateColumn=fieldTypes.find(f=>f.kind==="date"&&/purchase.*(time|date)|order.*(purchase|created)/i.test(f.name))?.name||fieldTypes.find(f=>f.kind==="date"&&!/^(year|month|week|day)$/i.test(f.name))?.name||"";
+ return {quality,metrics,dimensions,autoDimensions,dateColumn,fieldTypes};
 }
 async function aggregate(c,d,options={}){
- const {metrics,dimensions,dateColumn,quality}=d.profile;
- const metric=options.metric==="__count"?"":metrics.includes(options.metric)?options.metric:metrics.find(h=>/sales|revenue|amount|price|total|profit|value|cost/i.test(h))||metrics[0]||"";
- const value=metric?numeric(qi(metric)):"1";
- const nonadditive=metric&&/(?:^|_)(rate|ratio|percentage|percent|score|rating|age|installments|length|weight|width|height|duration|average|avg)(?:_|$)/i.test(metric);
- const aggregation=metric&&["sum","avg","min","max","count","distinct"].includes(options.aggregation)?options.aggregation:metric?(nonadditive?"avg":"sum"):"count";
- const sum=aggregation==="count"?"count(*)":aggregation==="distinct"?"count(distinct "+value+")":"coalesce("+aggregation+"("+value+"),0)";
+ const {metrics,dimensions,autoDimensions,dateColumn,quality,fieldTypes}=d.profile;
+ const fallback=fieldTypes.find(f=>f.kind==="additive")||fieldTypes.find(f=>["nonadditive","numeric"].includes(f.kind));
+ const field=options.metric==="__count"?null:fieldTypes.find(f=>f.name===options.metric)||(options.metric?null:fallback);
+ const metric=field?.name||"",isNumeric=!!field&&["coordinate","nonadditive","additive","numeric"].includes(field.kind);
+ const aggregation=field?(field.allowed.includes(options.aggregation)?options.aggregation:field.defaultAggregation):"rows";
+ const correction=field&&options.aggregation&&options.aggregation!=="auto"&&aggregation!==options.aggregation?"Selected aggregation is not valid for this field. Applied "+AGG_LABELS[aggregation]+".":undefined;
+ const value=metric?(isNumeric?numeric(qi(metric)):qi(metric)):"1";
+ const expression=aggregation==="rows"?"count(*)":aggregation==="count"?"count("+value+")":aggregation==="distinct"?"count(distinct "+value+")":aggregation==="sum"?"coalesce(sum("+value+"),0)":aggregation+"("+value+")";
  const mode=options.rankMode==="bottom"?"ASC":"DESC",limit=Number(options.rankCount)===20?20:10;
  const grain=["week","month","year","quarter"].includes(options.grain)?options.grain:"all";
  const trendGrain=["week","month","year"].includes(options.trendGrain)?options.trendGrain:"month";
- const where=[];
- if(dateColumn&&grain!=="all"){const days={week:7,month:30,quarter:90,year:365}[grain];const date=dateVal(qi(dateColumn));where.push(date+">=(SELECT max("+date+") FROM "+d.view+") - INTERVAL '"+days+" days'");}
- if(dateColumn){const date=dateVal(qi(dateColumn));if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.fromDate||"")))where.push(date+">=try_cast("+qs(options.fromDate)+" AS date)");if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.toDate||"")))where.push(date+"<=try_cast("+qs(options.toDate)+" AS date)");}
- if(dimensions.includes(options.dimension)&&String(options.dimensionValue||"").trim())where.push(normalized(qi(options.dimension))+"=lower("+qs(String(options.dimensionValue).trim().slice(0,200))+")");
+ const where=[],filters=[];
+ if(dateColumn&&grain!=="all"){const days={week:7,month:30,quarter:90,year:365}[grain];const date=dateVal(qi(dateColumn));where.push(date+">=(SELECT max("+date+") FROM "+d.view+") - INTERVAL '"+days+" days'");filters.push("Last "+days+" days of available "+dateColumn);}
+ if(dateColumn){const date=dateVal(qi(dateColumn));if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.fromDate||""))){where.push(date+">=try_cast("+qs(options.fromDate)+" AS date)");filters.push("From "+options.fromDate);}if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.toDate||""))){where.push(date+"<=try_cast("+qs(options.toDate)+" AS date)");filters.push("Through "+options.toDate);}}
+ if(dimensions.includes(options.dimension)&&String(options.dimensionValue||"").trim()){const v=String(options.dimensionValue).trim().slice(0,200);where.push(normalized(qi(options.dimension))+"=lower("+qs(v)+")");filters.push(options.dimension+" = "+v);}
  const search=String(options.search||"").trim().slice(0,100);
- if(search)where.push("("+d.displayHeaders.map(h=>"contains(lower(coalesce(cast("+qi(h)+" as varchar),'')),lower("+qs(search)+"))").join(" OR ")+")");
+ if(search){where.push("("+d.displayHeaders.map(h=>"contains(lower(coalesce(cast("+qi(h)+" as varchar),'')),lower("+qs(search)+"))").join(" OR ")+")");filters.push("Search: "+search);}
  const filter=where.length?" WHERE "+where.join(" AND "):"";
- const total=(await query(c,"SELECT count(*) n,"+sum+" AS total"+(metric?",count("+value+") numeric_count,avg("+value+") mean,min("+value+") min_value,max("+value+") max_value,stddev_pop("+value+") stddev":"")+" FROM "+d.view+filter))[0];
- const statistics=metric?{count:number(total.numeric_count),mean:total.mean==null?null:number(total.mean),min:total.min_value==null?null:number(total.min_value),max:total.max_value==null?null:number(total.max_value),stddev:total.stddev==null?null:number(total.stddev)}:null;
+ const total=(await query(c,"SELECT count(*) n,"+expression+" AS total"+(isNumeric?",count("+value+") numeric_count,avg("+value+") mean,min("+value+") min_value,max("+value+") max_value,stddev_pop("+value+") stddev":"")+" FROM "+d.view+filter))[0];
+ const scalar=v=>v==null?null:number(v),records=number(total.n);
+ const statistics=isNumeric?{count:number(total.numeric_count),mean:scalar(total.mean),min:scalar(total.min_value),max:scalar(total.max_value),stddev:scalar(total.stddev)}:null;
+ const scope={filtered:where.length>0,records,totalRows:d.fullRowCount,filters,rankCount:limit,rankMode:mode==="ASC"?"bottom":"top",trendGrain};
+ const aggregationLabel=metric?AGG_LABELS[aggregation]+" · "+metric:AGG_LABELS.rows;
  const groups=[];
- for(const column of (dimensions.includes(options.dimension)?[options.dimension]:dimensions.slice(0,6))){const q=qi(column);const data=await query(c,"SELECT coalesce(cast("+q+" as varchar),'(blank)') label,"+sum+" val FROM "+d.view+filter+" GROUP BY 1 ORDER BY val "+mode+",label LIMIT "+limit);groups.push({column,labels:data.map(x=>String(x.label)),values:data.map(x=>number(x.val))});}
- const ranking=groups.find(g=>/seller|product|customer|category|item|name/i.test(g.column))||groups[0]||{column:"",labels:[],values:[]};
- let trend={labels:[],values:[]};
- if(dateColumn){const date=dateVal(qi(dateColumn));const f=filter?(filter+" AND "):" WHERE ";const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+sum+" val FROM "+d.view+f+date+" IS NOT NULL GROUP BY 1 ORDER BY 1 DESC LIMIT 24");data.reverse();trend={labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val))};}
- const page=Math.max(0,Math.min(100000,Math.floor(Number(options.page)||0)));
+ for(const column of (dimensions.includes(options.dimension)?[options.dimension]:autoDimensions.slice(0,6))){const q=qi(column);const groupLabel="case when lower(trim("+q+"))='refferal' then 'Referral' else coalesce(cast("+q+" as varchar),'(blank)') end";const data=await query(c,"SELECT "+groupLabel+" label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+filter+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+mode+",label LIMIT "+limit);groups.push({column,labels:data.map(x=>String(x.label)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel,scopeKind:"ranked"});}
+ const ranking=groups.find(g=>/seller|product|customer|category|item|name/i.test(g.column))||groups[0]||{column:"",labels:[],values:[],groupCount:0};
+ let trend={labels:[],values:[],groupCount:0,aggregationLabel};
+ if(dateColumn){const date=dateVal(qi(dateColumn));const f=filter?(filter+" AND "):" WHERE ";const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+f+date+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 24");data.reverse();trend={labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel};}
+ const page=Math.max(0,Math.min(Math.max(0,Math.ceil(records/100)-1),Math.floor(Number(options.page)||0)));
  const preview=await query(c,"SELECT * FROM "+d.view+filter+" LIMIT 100 OFFSET "+page*100);
- return {metric,metrics,dimensions,dateColumn,quality,records:number(total.n),total:number(total.total),aggregation,statistics,groups,ranking,trend,preview,page};
+ return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,quality,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,groups,ranking,trend,preview,page};
 }
 const field=(d,h)=>d?.headers.find(x=>safeKey(x)===h);
 const has=(d,...hs)=>hs.every(h=>field(d,h));
@@ -223,15 +291,20 @@ async function connectedReport(c,m,options={}){
  if(m.statuses.includes(options.status))clauses.push("order_status="+qs(options.status));
  const where=clauses.length?" WHERE "+clauses.join(" AND "):"",and=where?where+" AND ":" WHERE ";
  const r=(await query(c,"SELECT count(*) orders,count(distinct customer_key) customers,coalesce(sum(item_count),0) items,sum(item_sales) sales,sum(freight) freight,sum(payment_value) payments,avg(item_sales) aov,avg(delivery_days) delivery,100*avg(late_delivery) late,sum(score_sum)/nullif(sum(score_count),0) rating,sum(score_count) reviews FROM connected_orders"+where))[0];
+ const allOrders=await count(c,"SELECT count(*) n FROM connected_orders");
+ const reportScope={filtered:clauses.length>0,records:number(r.orders),totalRows:allOrders,filters:[...(grain!=="all"?["Last "+days[grain]+" days of available order dates"]:[]),...(m.states.includes(options.state)?["Customer state: "+options.state]:[]),...(m.statuses.includes(options.status)?["Order status: "+options.status]:[])]};
+ const scopeLabel=(reportScope.filtered?"Filtered "+reportScope.records+" of "+allOrders:"All "+allOrders)+" connected orders";
  const kpis=[{label:"Orders",value:number(r.orders)},{label:"Item sales",value:number(r.sales)},{label:"Line items",value:number(r.items)},{label:"Customers",value:number(r.customers),note:m.identity},{label:"Avg. item sales per order with items",value:r.aov==null?null:number(r.aov)}];
  if(m.hasFreight)kpis.push({label:"Freight total",value:r.freight==null?null:number(r.freight)});
  if(m.hasPayments)kpis.push({label:"Recorded payments",value:r.payments==null?null:number(r.payments)});
  if(m.hasReviews)kpis.push({label:"Average review score",value:r.rating==null?null:number(r.rating),note:number(r.reviews)+" scored reviews"});
  if(m.hasDelivery)kpis.push({label:"Average delivery days",value:r.delivery==null?null:number(r.delivery)});
  if(m.hasLate)kpis.push({label:"Late deliveries (%)",value:r.late==null?null:number(r.late)});
+ const kpiOps={"Orders":"Record count","Item sales":"Sum of item sales","Line items":"Sum of matched line-item counts","Customers":"Distinct customer IDs","Avg. item sales per order with items":"Average of orders with items","Freight total":"Sum of matched freight","Recorded payments":"Sum of recorded payments","Average review score":"Average of scored reviews","Average delivery days":"Average of valid delivered orders","Late deliveries (%)":"Percentage of deliveries with known estimated dates"};
+ for(const k of kpis){k.aggregationLabel=kpiOps[k.label]||"Computed metric";k.scope=scopeLabel;}
  const charts=[],limit=Number(options.rankCount)===20?20:10,mode=options.rankMode==="bottom"?"ASC":"DESC";
- const chart=async(title,table,col,measure,extra="")=>{const rs=await query(c,"SELECT cast("+col+" AS VARCHAR) label,"+measure+" val FROM "+table+and+col+" IS NOT NULL "+extra+" GROUP BY 1 ORDER BY val "+mode+",label LIMIT "+limit);if(rs.length)charts.push({title,labels:rs.map(x=>String(x.label)),values:rs.map(x=>number(x.val))})};
- const tr=await query(c,"SELECT cast(date_trunc("+qs(trend)+",order_date) AS VARCHAR) label,sum(item_sales) val FROM connected_orders"+and+"order_date IS NOT NULL GROUP BY 1 ORDER BY 1 DESC LIMIT 36");tr.reverse();if(tr.length)charts.push({title:"Item sales trend",labels:tr.map(x=>String(x.label).slice(0,10)),values:tr.map(x=>number(x.val)),trend:true});
+ const chart=async(title,table,col,measure,extra="")=>{const grainNote=table==="connected_lines"?"Matched line items":table==="connected_payments"?"Matched payment records":"Connected orders";const matched=table==="connected_orders"?"":" AND EXISTS(SELECT 1 FROM connected_order_core o WHERE o.order_key="+table+".order_key)";const rs=await query(c,"SELECT cast("+col+" AS VARCHAR) label,"+measure+" val,count(*) OVER() group_count FROM "+table+and+col+" IS NOT NULL "+matched+" "+extra+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+mode+",label LIMIT "+limit);if(rs.length)charts.push({title,labels:rs.map(x=>String(x.label)),values:rs.map(x=>number(x.val)),aggregationLabel:measure.startsWith("count")?"Record count":measure.includes("payment")?"Sum of recorded payments":"Sum of item sales",scope:scopeLabel+" · "+grainNote+" · non-empty group values · "+(mode==="ASC"?"Bottom ":"Top ")+Math.min(limit,number(rs[0].group_count))+" / "+number(rs[0].group_count)+" groups",groupCount:number(rs[0].group_count)})};
+ const tr=await query(c,"SELECT cast(date_trunc("+qs(trend)+",order_date) AS VARCHAR) label,sum(item_sales) val,count(*) OVER() group_count FROM connected_orders"+and+"order_date IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 36");tr.reverse();if(tr.length)charts.push({title:"Item sales trend",labels:tr.map(x=>String(x.label).slice(0,10)),values:tr.map(x=>number(x.val)),trend:true,aggregationLabel:"Sum of item sales per "+trend,scope:scopeLabel+" · dated orders · latest "+tr.length+" / "+number(tr[0].group_count)+" periods"});
  await chart("Item sales by product category","connected_lines","category","sum(item_sales)");
  await chart("Item sales by customer state","connected_orders","customer_state","sum(item_sales)");
  await chart("Orders by status","connected_orders","order_status","count(*)");
@@ -243,7 +316,7 @@ async function connectedReport(c,m,options={}){
  if(r.orders>0)insights.push({title:"Basket size",detail:(number(r.items)/number(r.orders)).toFixed(2)+" line items per order across the selected orders."});
  if(m.hasReviews&&r.rating!=null)insights.push({title:"Customer feedback",detail:number(r.rating).toFixed(2)+" average review score from "+number(r.reviews)+" scored reviews."});
  if(r.delivery!=null)insights.push({title:"Delivery",detail:number(r.delivery).toFixed(1)+" days average for valid delivered orders."});
- return {...m,kpis,charts,insights,filters:{grain,trendGrain:trend,state:options.state||"",status:options.status||"",rankCount:limit,rankMode:options.rankMode||"top"},notes:"Amounts are source units, across all selected order statuses. Orders with no matching items do not contribute to item sales. Payments and item sales are shown separately."};
+ return {...m,schemaVersion:25,scope:reportScope,kpis,charts,insights,filters:{grain,trendGrain:trend,state:m.states.includes(options.state)?options.state:"",status:m.statuses.includes(options.status)?options.status:"",rankCount:limit,rankMode:options.rankMode||"top"},notes:"Amounts are source units, across all selected order statuses. Orders with no matching items do not contribute to item sales. Payments and item sales are shown separately."};
 }
 
 export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgress}){
@@ -258,8 +331,7 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
      onProgress?.("Reading "+name,10+Math.floor(i/Math.max(1,files.length)*50));
      if(tables.length>=MAX_TABLES)throw Error("Analysis table limit reached (100)");
      if(["csv","tsv","txt","parquet","json","jsonl"].includes(format)){
-      const source=format==="parquet"?"read_parquet("+qs(path)+")":format==="json"||format==="jsonl"?"read_json_auto("+qs(path)+")":await csvSource(path,format);
-      const t=await ingest(c,source,name,tableIndex++,i);tables.push(t);loaded++;return;
+      const t=["csv","tsv","txt"].includes(format)?await csvCompatible(c,path,name,format,tableIndex++,i,dir,warnings,onProgress):await ingest(c,format==="parquet"?"read_parquet("+qs(path)+")":"read_json_auto("+qs(path)+")",name,tableIndex++,i);tables.push(t);loaded++;return;
      }
      if(size>30*MiB)throw Error("Large Excel worksheet exceeds 30 MB parser safety limit. Convert that worksheet to CSV.");
      const buffer=await readFile(path),sheets=parseOne(name,buffer);
@@ -267,20 +339,20 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
       const tmp=join(dir,randomUUID()+".jsonl");
       try{if(tables.length>=MAX_TABLES)throw Error("Analysis table limit reached");if(!sheet.rows.length)throw Error("Worksheet is empty");await writeFile(tmp,sheet.rows.map(x=>JSON.stringify(x)).join("\n"),{mode:0o600});
        const t=await ingest(c,"read_json_auto("+qs(tmp)+", format='newline_delimited')",name+(sheet.sheetName?" / "+sheet.sheetName:""),tableIndex++,i);tables.push(t);loaded++;
-      }catch(e){partial=true;errors.push({fileIndex:i,name:name+" / "+sheet.sheetName,message:e.message});}
+      }catch(e){partial=true;errors.push({fileIndex:i,name:name+" / "+sheet.sheetName,message:friendlyError(e,format)});}
       finally{await unlink(tmp).catch(()=>{});}
      }
-    }catch(e){partial=true;errors.push({fileIndex:i,name,message:String(e.message||e).slice(0,400)});}
+    }catch(e){partial=true;errors.push({fileIndex:i,name,message:friendlyError(e,format)});}
    };
    try{if(ext(f.originalname)==="zip")await archive(f.path,f.originalname,dir,budget,handle);else if(SUPPORTED.has(ext(f.originalname)))await handle(f.path,f.originalname,ext(f.originalname),f.size);else throw Error("Unsupported file format");}
-   catch(e){partial=true;errors.push({fileIndex:i,name:f.originalname,message:String(e.message||e).slice(0,400)});}
+   catch(e){partial=true;errors.push({fileIndex:i,name:f.originalname,message:friendlyError(e,ext(f.originalname))});}
    if(!loaded&&!errors.some(e=>e.fileIndex===i))errors.push({fileIndex:i,name:f.originalname,message:"Archive has no supported tables"});
    responseFiles.push({fileIndex:i,name:f.originalname,bytes:f.size,extractedDatasets:loaded,status:loaded?(partial?"partial":"ready"):"failed"});
   }
   if(!tables.length)return {datasets:[],relationships:[],errors,warnings,files:responseFiles,session:null};
   onProgress?.("Matching all cleaned tables on server",65);
   const {links,warning}=await discover(c,tables,onProgress);if(warning)warnings.push(warning);
-  let model=null,connected=null;try{onProgress?.("Building connected multi-table business model",72);model=await buildConnected(c,tables,links);if(model)connected=await connectedReport(c,model);}catch(e){warnings.push("Connected business model unavailable: "+String(e.message||e).slice(0,180));model=null;}
+  let model=null,connected=null;try{onProgress?.("Building connected multi-table business model",72);model=await buildConnected(c,tables,links);if(model)connected=await connectedReport(c,model);}catch(e){warnings.push("A connected business model could not be validated; individual source analysis is still available.");model=null;}
   const datasets=[];
   for(let i=0;i<tables.length;i++){
    const d=tables[i];onProgress?.("Building full-data insights: "+d.name,75+Math.floor(i/tables.length*20));
@@ -300,3 +372,4 @@ export async function queryLargeAnalytics(session,datasetId,options){
  const d=session.tables.find(t=>t.id===datasetId);if(!d)throw Error("Dataset not found");
  const db=await connection(session.dbPath,session.dir);try{return await aggregate(db.c,d,options);}finally{db.close();}
 }
+
