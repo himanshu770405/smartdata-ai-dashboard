@@ -30,3 +30,20 @@ test("exact match evidence, blocked many-to-many, scoped insights and recoverabl
   const recovery=r.datasets.find(d=>d.name.endsWith("recovery.csv"));assert.equal(recovery.fullRowCount,4);
  }finally{await rm(dir,{recursive:true,force:true});}
 });
+
+test("large ZIP retains the true CSV header and every data row",async()=>{
+ const dir=await mkdtemp(join(tmpdir(),"smartdata-v27-large-"));
+ try{
+  const n=180000,rows=["order_id,customer_id,amount,order_date,category,note"];
+  for(let i=0;i<n;i++)rows.push(i+",c"+(i%1200)+","+(i%100+1)+",2025-"+String(i%12+1).padStart(2,"0")+"-01,category"+(i%12)+","+"synthetic test description ".repeat(8)+i);
+  const csv=rows.join("\n"),zip=new JSZip();zip.file("orders.csv",csv);zip.file("customers.csv","customer_id,customer_name\n"+Array.from({length:1200},(_,i)=>"c"+i+",Client "+i).join("\n"));
+  const path=join(dir,"large.zip");await writeFile(path,await zip.generateAsync({type:"nodebuffer",compression:"DEFLATE"}));
+  const r=await runLargeAnalysis({files:[{path,originalname:"large.zip",size:(await stat(path)).size}],dir,jobId:"large",token:"test",parseOne:()=>[]});
+  assert.equal(r.datasets.length,2);assert.equal(r.errors.length,0);
+  const d=r.datasets.find(d=>d.name.endsWith("orders.csv"));
+  assert.deepEqual(d.headers,["order_id","customer_id","amount","order_date","category","note"]);
+  assert.equal(d.input,n);assert.equal(d.fullRowCount,n);assert.equal(d.large,true);assert.equal(d.serverAnalytics.records,n);assert.equal(d.serverAnalytics.total,9090000);
+  const link=r.relationships.find(l=>l.ha==="customer_id"&&l.hb==="customer_id");assert.equal(link.matchedRowsA,n);assert.equal(link.unmatchedRowsA,0);assert.ok(link.joinPreview.length>0);
+  const filtered=await queryLargeAnalytics(r.session,d.id,{metric:"order_id",aggregation:"distinct"});assert.equal(filtered.total,n);
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
