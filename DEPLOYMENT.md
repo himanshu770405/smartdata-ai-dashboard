@@ -1,4 +1,4 @@
-# SmartData AI v2.7 — deployment and privacy
+# SmartData AI v2.8 — deployment and privacy
 
 ## Frontend and API
 
@@ -36,3 +36,6 @@ node --test test/*.test.js
 ```
 
 The regressions cover safe field aggregations, filtered scope, quoted/multiline CSV, partial ZIP recovery, counted malformed rows, exact relationships, many-to-many safeguards and computed insights.
+
+
+ZIP and 7z archives are extracted on the server. The pinned 7z decoder uses a child process with no Supabase secrets, bounded output, finite execution time, literal entry selection, and random private temporary paths. Archive entries are capped by the shared expanded-size budget. Encrypted archives are not supported.
