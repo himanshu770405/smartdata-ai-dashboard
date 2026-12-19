@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@duckdb/node-api": "2.0.1-r.1",
+    "7z-bin": "26.6.1",
     "cors": "^2.8.5",
     "csv-parse": "7.0.3",
     "express": "^4.21.2",
