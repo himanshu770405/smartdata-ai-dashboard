@@ -1,6 +1,7 @@
 import { DuckDBInstance } from "@duckdb/node-api";
 import yauzl from "yauzl";
 import { parse as csvStream } from "csv-parse";
+import { parse as parseCsvHeader } from "csv-parse/sync";
 import { createReadStream, createWriteStream } from "node:fs";
 import { readFile, writeFile, mkdir, unlink, open } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
@@ -72,11 +73,21 @@ async function sniffCsv(path,format){
  return {delimiter:format==="tsv"?"\t":candidates.sort((a,b)=>counts.get(b)-counts.get(a))[0],utf16,be};
 }
 async function csvSource(path,format,compat=false){
- const {delimiter,utf16}=await sniffCsv(path,format),enc=utf16?", encoding='utf-16'":"";
- const opts="header=true, all_varchar=true, auto_detect=true, sample_size=20480, parallel=false, maximum_line_size=16777216, delim="+qs(delimiter)+", quote="+qs('"')+", escape="+qs('"')+", "+(compat?"null_padding=true, strict_mode=false":"null_padding=false, strict_mode=true")+enc;
+ const {delimiter,utf16,be}=await sniffCsv(path,format),enc=utf16?", encoding='utf-16'":"";
+ // Bind the first logical CSV record as the schema rather than allowing the auto-sniffer
+ // to skip a genuine data row and promote it to a header on wide/large files.
+ const fh=await open(path,"r"),buf=Buffer.alloc(262144);let bytesRead=0;
+ try{({bytesRead}=await fh.read(buf,0,buf.length,0));}finally{await fh.close();}
+ const decoder=new TextDecoder(utf16?(be?"utf-16be":"utf-16le"):"utf-8",{fatal:false});
+ const sample=decoder.decode(buf.subarray(0,bytesRead));
+ const first=parseCsvHeader(sample,{delimiter,bom:true,to:1,skip_empty_lines:true,max_record_size:262144})[0];
+ if(!first?.length||first.length>MAX_COLS)throw Error("Unsupported column count: "+(first?.length||0));
+ const used=new Set(),headers=first.map((v,i)=>{const root=String(v??"").trim()||"column_"+(i+1);let h=root,n=1;while(used.has(h.toLowerCase()))h=root+"_"+n++;used.add(h.toLowerCase());return h;});
+ const columns="{"+headers.map(h=>qs(h)+": 'VARCHAR'").join(",")+"}";
+ const opts="header=true, skip=0, auto_detect=false, columns="+columns+", parallel=false, maximum_line_size=16777216, delim="+qs(delimiter)+", quote="+qs('"')+", escape="+qs('"')+", "+(compat?"null_padding=true, strict_mode=false":"null_padding=false, strict_mode=true")+enc;
  return "read_csv("+qs(path)+", "+opts+")";
 }
-const resourceError=e=>/out of memory|memory limit|disk space|no space|permission denied|temp directory|exceeds|empty|column count|limit reached/i.test(String(e?.message||e));
+const resourceError=e=>/out of memory|memory limit|disk space|no space|permission denied|temp directory|exceeds|^table is empty$|^worksheet is empty$|^unsupported column count|limit reached/i.test(String(e?.message||e).split(/\r?\n/,1)[0]);
 export function friendlyError(e,format=""){
  const m=String(e?.message||e||"");
  if(/session expired|job expired|not found|server busy|upload batch|select at least|unsupported file|no usable datasets|no usable tables|empty sheet|table is empty|worksheet is empty|analysis table limit|spreadsheet.*limit|expanded zip limit|nested zip depth|zip entries|encrypted zip|exceeds|too many data entries|limit reached|column count/i.test(m)&&!/[\n\r]/.test(m)&&m.length<220&&!/\/tmp\//i.test(m))return m;
