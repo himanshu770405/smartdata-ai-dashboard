@@ -7,220 +7,254 @@ import JSZip from "jszip";
 import * as XLSX from "xlsx";
 import { parse as parseCsv } from "csv-parse/sync";
 import { randomUUID } from "node:crypto";
+import { readFile, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+const app=express();
+const PORT=Number(process.env.PORT||10000);
+const SUPABASE_URL=(process.env.SUPABASE_URL||"").replace(/\/$/,"");
+const BRIDGE_TOKEN=process.env.SMARTDATA_BRIDGE_TOKEN||"";
+const BUCKET=process.env.STORAGE_BUCKET||"smartdata-uploads";
+const FRONTEND_ORIGIN=process.env.FRONTEND_ORIGIN||"https://smartdata-ai-dashboard.onrender.com";
+const MAX_UPLOAD_BYTES=Math.min(Number(process.env.MAX_UPLOAD_BYTES||100*1024*1024),100*1024*1024);
+const MAX_EXPANDED_BYTES=Math.min(Number(process.env.MAX_EXPANDED_BYTES||100*1024*1024),100*1024*1024);
+const MAX_ENTRY_BYTES=Math.min(Number(process.env.MAX_ENTRY_BYTES||30*1024*1024),40*1024*1024);
+const MAX_FILES=Math.min(Number(process.env.MAX_FILES||20),20);
+const MAX_CELLS=2000000, MAX_TABLES=100;
+const SUPPORTED=new Set(["csv","tsv","txt","xlsx","xls","xlsm","ods","json","jsonl"]);
+const configured=()=>Boolean(SUPABASE_URL&&BRIDGE_TOKEN);
+const safeName=(s="dataset")=>s.replace(/[^a-zA-Z0-9._-]/g,"_").slice(0,150)||"dataset";
+const extOf=(s="")=>s.toLowerCase().split(".").pop()||"";
+const errMsg=e=>e instanceof Error?e.message:"Processing error";
+app.set("trust proxy",1);
+app.use(helmet({crossOriginResourcePolicy:{policy:"cross-origin"}}));
+app.use(cors({origin(origin,cb){return !origin||origin===FRONTEND_ORIGIN?cb(null,true):cb(new Error("Origin not allowed"));},methods:["GET","POST","OPTIONS"],allowedHeaders:["Content-Type","Authorization","apikey"]}));
+app.use(express.json({limit:"25mb"}));
+app.use(rateLimit({windowMs:60000,limit:15,standardHeaders:"draft-7",legacyHeaders:false}));
+const upload=multer({storage:multer.diskStorage({destination:tmpdir(),filename(_req,_file,cb){cb(null,"smartdata-upload-"+randomUUID());}}),limits:{fileSize:MAX_UPLOAD_BYTES,files:MAX_FILES,fields:2,fieldSize:1024}});
+let activeJobs=0;
+async function bridge(body){
+ if(!configured())throw new Error("Supabase bridge is not configured");
+ const res=await fetch(SUPABASE_URL+"/functions/v1/smartdata-ingestion-bridge",{method:"POST",headers:{"Content-Type":"application/json","x-smartdata-token":BRIDGE_TOKEN},body:JSON.stringify(body),signal:AbortSignal.timeout(25000)});
+ if(!res.ok)throw new Error("Supabase bridge HTTP "+res.status);
+ return res.json();
+}
+async function dbWrite(table,rows,id){
+ return bridge({action:"write",table,method:id?"PATCH":"POST",rows,id});
+}
+async function storeFile(path,buffer,mime){
+ const {signedUrl}=await bridge({action:"sign",path});
+ if(typeof signedUrl!=="string"||new URL(signedUrl).origin!==new URL(SUPABASE_URL).origin)throw new Error("Invalid storage upload URL");
+ const response=await fetch(signedUrl,{method:"PUT",headers:{"Content-Type":mime||"application/octet-stream","x-upsert":"false"},body:buffer,signal:AbortSignal.timeout(60000)});
+ if(!response.ok)throw new Error("Supabase Storage HTTP "+response.status);
+}
+                                                     
+                                                                                                                                       
+const norm = (v        ) => String(v ?? '').trim().toLowerCase().replace(/\s+/g,' ');
+const num = (v        )             => {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v !== 'string') return null;
+  const s=v.trim().replace(/[₹$£€,\s%]/g,'');
+  if (!s || !/^-?\d+(\.\d+)?$/.test(s)) return null;
+  const n=Number(s); return Number.isFinite(n)?n:null;
+};
+const safeField=(h       )=>h.normalize('NFKC').replace(/([a-z0-9])([A-Z])/g,'$1_$2').toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
+const tokens=(h       )=>safeField(h).split('_').filter(Boolean).flatMap(t=>/^(product|item|seller|vendor|customer|order|category|supplier|employee|store|region|department|transaction|user|client|buyer|merchant)(id|name|code)$/.test(t)?t.split(/(?=id$|name$|code$)/):[t]);
+const aliases                      ={items:'product',item:'product',products:'product',vendors:'seller',vendor:'seller',sellers:'seller',merchant:'seller',merchants:'seller',clients:'customer',client:'customer',buyers:'customer',buyer:'customer',customers:'customer',categories:'category',cat:'category',dept:'department',departments:'department',orders:'order',suppliers:'supplier',stores:'store',regions:'region',employees:'employee',transactions:'transaction',users:'user'};
+const semanticKey=(h       )=>{const s=tokens(h).filter(x=>!['id','key','code','uuid','name','title','label','fk','pk','primary','foreign','identifier'].includes(x)).map(x=>aliases[x]||x).join(' ');return ['unit cost category','unitcost category','unitcostcategory'].includes(s)?'category':s;};
+const isIdField=(h       )=>tokens(h).some(t=>['id','key','code','uuid','sku','identifier','vid','zip','postal'].includes(t));
+const isLabelField=(h       )=>tokens(h).some(t=>['name','title','label','city','state','country','category','description','email','brand','region','type','status','model','address'].includes(t));
+const fieldBase=(h       )=>semanticKey(h).replace(/ /g,'_');
+const labelFor=(column       ,fields         )=>fields.find(h=>h!==column&&semanticKey(h)===semanticKey(column)&&isLabelField(h)&&!isIdField(h))||column;
+const tableEntity=(d)=>{for(const part of d.name.split(' / ').reverse()){const t=tokens(part.replace(/\.(csv|xlsx?|xlsm|jsonl?|tsv|txt|ods|zip)\b/gi,' ')).map(x=>aliases[x]||x);const f=Array.from(new Set(t.filter(x=>['product','seller','customer','order','category','supplier','employee','store','region','department','transaction','user'].includes(x))));if(f.length===1)return f[0];if(f.length>1)return '';}return '';};
+const entityKey=(d        ,h       )=>semanticKey(h)||tableEntity(d);
+const joinCandidate=(a        ,b        ,left       ,right       )=>{const x=entityKey(a,left),y=entityKey(b,right);if(!x||x!==y)return false;if(isIdField(left)||isIdField(right))return isIdField(left)&&isIdField(right);return isLabelField(left)&&isLabelField(right);};
+const keyValue=(v        )=>norm(v).normalize('NFKC');
+const makeIndex=(d        ,h       )=>{const index=new Map              ();for(const r of d.rows){const k=keyValue(r[h]);if(k){const list=index.get(k);if(list)list.push(r);else index.set(k,[r]);}}return index;};
+                                                                                                                                                                                                                           
+const discoverLinks=(datasets          )=>{
+ const result           =[];const cache=new Map                                       ();
+ const get=(d        ,h       )=>{let cols=cache.get(d);if(!cols){cols=new Map();cache.set(d,cols);}let idx=cols.get(h);if(!idx){idx=makeIndex(d,h);cols.set(h,idx);}return idx;};
+ for(let i=0;i<datasets.length;i++)for(let j=i+1;j<datasets.length;j++){const a=datasets[i],b=datasets[j];for(const ha of a.headers)for(const hb of b.headers){
+ if(!joinCandidate(a,b,ha,hb))continue;const indexA=get(a,ha),indexB=get(b,hb);let matches=0;for(const k of indexA.keys())if(indexB.has(k))matches++;
+ const coverageA=matches/Math.max(1,indexA.size),coverageB=matches/Math.max(1,indexB.size);
+ const uniqueA=Array.from(indexA.values()).every(v=>v.length===1),uniqueB=Array.from(indexB.values()).every(v=>v.length===1);
+ const generic=!semanticKey(ha)||!semanticKey(hb),required=generic ? .8 : isIdField(ha) ? .5 : .6;
+ const singleton=matches===1&&indexA.size===1&&indexB.size===1&&!generic;
+ const qualified=(matches>=2||singleton)&&Math.max(coverageA,coverageB)>=required&&(uniqueA||uniqueB);
+ const reason=qualified?'Matched':!matches?'No shared values':!uniqueA&&!uniqueB?'Many-to-many: manual review required':matches<2&&!singleton?'Too few shared values':'Low value overlap';
+ result.push({a,b,ha,hb,matches,coverageA,coverageB,uniqueA,uniqueB,qualified,reason,indexA,indexB});
+ }}
+ return result.sort((a,b)=>Number(b.qualified)-Number(a.qualified)||Number(isIdField(b.ha))-Number(isIdField(a.ha))||Math.max(b.coverageA,b.coverageB)-Math.max(a.coverageA,a.coverageB)||b.matches-a.matches);
+};
+const descriptiveFields=(d        ,key       )=>d.headers.filter(h=>h!==key&&!isIdField(h)&&isLabelField(h));
+const enrichRows=(active                  ,links           )=>{
+ if(!active)return []         ;
+ const graph=new Map                                                                          ();
+ for(const l of links.filter(l=>l.qualified)){const add=(source        ,target        ,from       ,to       ,index                  )=>{const edges=graph.get(source)||[];edges.push({target,from,to,index});graph.set(source,edges);};if(l.uniqueB)add(l.a,l.b,l.ha,l.hb,l.indexB);if(l.uniqueA)add(l.b,l.a,l.hb,l.ha,l.indexA);}
+ return active.rows.map(row=>{const out    ={...row};const queue=[{dataset:active,row,depth:0}];const visited=new Set         ([active]);const conflicts=new Set        ();
+ const append=(key       ,value            )=>{if(!key||value===''||value==null||active.headers.includes(key)||conflicts.has(key))return;if(out[key]!==undefined&&keyValue(out[key])!==keyValue(value)){delete out[key];conflicts.add(key);return;}out[key]=value;};
+ for(let i=0;i<queue.length;i++){const current=queue[i];if(current.depth>=3)continue;for(const edge of graph.get(current.dataset)||[]){if(visited.has(edge.target))continue;const found=edge.index.get(keyValue(current.row[edge.from]))||[];if(found.length!==1)continue;const match=found[0],base=fieldBase(edge.from)||fieldBase(edge.to)||tableEntity(edge.target)||'related';
+ for(const label of descriptiveFields(edge.target,edge.to)){const ls=safeField(label);append(ls===base||ls.startsWith(base+'_')?ls:base+'_'+ls,match[label]);}
+ if(!visited.has(edge.target)){visited.add(edge.target);queue.push({dataset:edge.target,row:match,depth:current.depth+1});}}}
+ return out;});
+};
 
-const app = express();
-const PORT = Number(process.env.PORT || 10000);
-const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
-const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-const STORAGE_BUCKET = process.env.STORAGE_BUCKET || "smartdata-uploads";
-const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "https://smartdata-ai-dashboard.onrender.com";
-const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES || 100 * 1024 * 1024);
-const MAX_EXPANDED_BYTES = Number(process.env.MAX_EXPANDED_BYTES || 250 * 1024 * 1024);
-const MAX_ENTRY_BYTES = Number(process.env.MAX_ENTRY_BYTES || 30 * 1024 * 1024);
-const MAX_FILES = Number(process.env.MAX_FILES || 20);
-
-app.set("trust proxy", 1);
-app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
-app.use(cors({
-  origin(origin, callback) {
-    if (!origin || origin === FRONTEND_ORIGIN) return callback(null, true);
-    return callback(new Error("Origin not allowed"));
-  },
-  methods: ["GET", "POST", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "apikey"]
-}));
-app.use(express.json({ limit: "1mb" }));
-app.use(rateLimit({ windowMs: 60_000, limit: 12, standardHeaders: "draft-7", legacyHeaders: false }));
-
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_UPLOAD_BYTES, files: MAX_FILES, fieldSize: 1024 * 1024 }
-});
-
-function configured() {
-  return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
-}
-function safeName(name = "dataset") {
-  return name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 150) || "dataset";
-}
-function extOf(name = "") {
-  return name.toLowerCase().split(".").pop() || "";
-}
-function assertConfig() {
-  if (!configured()) {
-    const error = new Error("Backend is deployed, but Supabase server credentials are not configured. Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Render Environment.");
-    error.status = 503;
-    throw error;
-  }
-}
-async function supabaseRequest(path, options = {}) {
-  assertConfig();
-  const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-    ...options,
-    headers: {
-      apikey: SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-      "Content-Type": "application/json",
-      Prefer: "return=representation",
-      ...(options.headers || {})
-    }
-  });
-  const body = await response.text();
-  if (!response.ok) throw new Error(`Supabase ${response.status}: ${body.slice(0, 500)}`);
-  return body ? JSON.parse(body) : null;
-}
-async function storeFile(path, buffer, contentType) {
-  assertConfig();
-  const response = await fetch(`${SUPABASE_URL}/storage/v1/object/${STORAGE_BUCKET}/${path.split("/").map(encodeURIComponent).join("/")}`, {
-    method: "POST",
-    headers: {
-      apikey: SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-      "Content-Type": contentType || "application/octet-stream",
-      "x-upsert": "false"
-    },
-    body: buffer
-  });
-  if (!response.ok) throw new Error(`Storage ${response.status}: ${(await response.text()).slice(0, 500)}`);
-}
-function previewCsv(buffer) {
-  const rows = parseCsv(buffer, {
-    bom: true, columns: true, skip_empty_lines: true, relax_column_count: true,
-    skip_records_with_error: true
-  });
-  return { rows, columns: rows.length ? Object.keys(rows[0]) : [], preview: rows.slice(0, 50) };
-}
-function parseWorkbook(buffer) {
-  const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true, dense: true });
-  return workbook.SheetNames.map((sheetName) => {
-    const sheet = workbook.Sheets[sheetName];
-    const rows = XLSX.utils.sheet_to_json(sheet, { defval: null, raw: false, blankrows: false });
-    return {
-      datasetName: sheetName,
-      rowCount: rows.length,
-      columns: rows.length ? Object.keys(rows[0]) : [],
-      rows,
-      preview: rows.slice(0, 50)
-    };
-  });
-}
-async function parseOne(name, buffer) {
-  const ext = extOf(name);
-  if (["csv", "tsv", "txt"].includes(ext)) {
-    const result = previewCsv(buffer);
-    return [{ datasetName: name, rowCount: result.rows.length, columns: result.columns, rows: result.rows, preview: result.preview }];
-  }
-  if (["xlsx", "xls", "xlsm", "ods"].includes(ext)) return parseWorkbook(buffer);
-  if (["json", "jsonl"].includes(ext)) {
-    let rows;
-    if (ext === "jsonl") rows = buffer.toString("utf8").split(/\r?\n/).filter(Boolean).slice(0, 51).map((line) => JSON.parse(line));
-    else {
-      const value = JSON.parse(buffer.toString("utf8"));
-      rows = Array.isArray(value) ? value.slice(0, 51) : [value];
-    }
-    const columns = rows.length && rows[0] && typeof rows[0] === "object" ? Object.keys(rows[0]) : [];
-    return [{ datasetName: name, rowCount: rows.length, columns, rows, preview: rows.slice(0, 50) }];
-  }
-  throw new Error(`Unsupported file type: .${ext}`);
-}
-async function collectDatasets(file) {
-  if (extOf(file.originalname) !== "zip") return [{ name: file.originalname, buffer: file.buffer, extractedFrom: null }];
-  const zip = await JSZip.loadAsync(file.buffer, { checkCRC32: false });
-  const out = [];
-  let expanded = 0;
-  for (const [entryName, entry] of Object.entries(zip.files)) {
-    if (entry.dir || entryName.startsWith("__MACOSX/") || entryName.split("/").some((part) => part === "..")) continue;
-    const ext = extOf(entryName);
-    if (!["csv", "tsv", "txt", "xlsx", "xls", "xlsm", "ods", "json", "jsonl"].includes(ext)) continue;
-    if (entry._data?.uncompressedSize > MAX_ENTRY_BYTES) throw new Error(`ZIP entry too large: ${entryName}`);
-    const buffer = await entry.async("nodebuffer");
-    expanded += buffer.length;
-    if (buffer.length > MAX_ENTRY_BYTES || expanded > MAX_EXPANDED_BYTES) throw new Error("ZIP expanded size limit exceeded. Split the archive into smaller ZIP files.");
-    out.push({ name: entryName, buffer, extractedFrom: file.originalname });
-  }
-  return out;
-}
-app.get("/healthz", (_req, res) => res.json({
-  ok: true, service: "smartdata-ai-backend", version: "1.0.0",
-  supabaseConfigured: configured(), limits: { maxUploadBytes: MAX_UPLOAD_BYTES, maxFiles: MAX_FILES }
-}));
-app.get("/api/status", (_req, res) => res.json({
-  ok: true, supabaseConfigured: configured(),
-  storageBucket: STORAGE_BUCKET,
-  supported: [".zip", ".csv", ".tsv", ".txt", ".xlsx", ".xls", ".xlsm", ".ods", ".json", ".jsonl"],
-  limits: { maxUploadBytes: MAX_UPLOAD_BYTES, maxExpandedBytes: MAX_EXPANDED_BYTES, maxFiles: MAX_FILES }
-}));
-app.post("/api/upload", upload.array("files", MAX_FILES), async (req, res) => {
-  let jobId;
-  try {
-    const persistenceEnabled = configured();
-    const files = req.files || [];
-    if (!files.length) return res.status(400).json({ error: "Select at least one file using the files field." });
-    const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
-    const [job] = persistenceEnabled ? await supabaseRequest("processing_jobs", {
-      method: "POST",
-      body: JSON.stringify([{ status: "extracting", original_file_count: files.length, total_bytes: totalBytes, progress: 5 }])
-    }) : [{ id: randomUUID() }];
-    jobId = job.id;
-    const responseFiles = [];
-    const responseDatasets = [];
-    const datasets = [];
-    let processed = 0;
-    for (const file of files) {
-      const originalPath = `${jobId}/original/${randomUUID()}-${safeName(file.originalname)}`;
-      let fileRow = { id: null };
-      if (persistenceEnabled) {
-        await storeFile(originalPath, file.buffer, file.mimetype);
-        [fileRow] = await supabaseRequest("uploaded_files", {
-          method: "POST",
-          body: JSON.stringify([{
-            job_id: jobId, original_name: file.originalname, storage_path: originalPath,
-            file_type: extOf(file.originalname), size_bytes: file.size, status: "extracting"
-          }])
-        });
-      }
-      const parts = await collectDatasets(file);
-      for (const part of parts) {
-        const partPath = `${jobId}/extracted/${randomUUID()}-${safeName(part.name)}`;
-        if (persistenceEnabled && part.extractedFrom) await storeFile(partPath, part.buffer, "application/octet-stream");
-        const parsedSheets = await parseOne(part.name, part.buffer);
-        for (const sheet of parsedSheets) {
-          responseDatasets.push({ name: part.name, sheetName: sheet.datasetName === part.name ? null : sheet.datasetName, rows: sheet.rows || [], headers: sheet.columns || [] });
-          if (persistenceEnabled) datasets.push({
-            job_id: jobId, file_id: fileRow.id, dataset_name: part.name,
-            sheet_name: sheet.datasetName === part.name ? null : sheet.datasetName,
-            row_count: sheet.rowCount, column_count: sheet.columns.length,
-            schema_json: { columns: sheet.columns }, preview_json: sheet.preview
-          });
-        }
-      }
-      if (persistenceEnabled) await supabaseRequest(`uploaded_files?id=eq.${fileRow.id}`, {
-        method: "PATCH", body: JSON.stringify({ status: "ready" })
-      });
-      responseFiles.push({ name: file.originalname, bytes: file.size, extractedDatasets: parts.length });
-      processed++;
-      if (persistenceEnabled) await supabaseRequest(`processing_jobs?id=eq.${jobId}`, {
-        method: "PATCH", body: JSON.stringify({ processed_file_count: processed, progress: Math.min(90, 10 + Math.round(processed / files.length * 80)) })
-      });
-    }
-    if (persistenceEnabled && datasets.length) {
-      for (let i = 0; i < datasets.length; i += 100) {
-        await supabaseRequest("datasets", { method: "POST", body: JSON.stringify(datasets.slice(i, i + 100)) });
-      }
-    }
-    if (persistenceEnabled) await supabaseRequest(`processing_jobs?id=eq.${jobId}`, {
-      method: "PATCH", body: JSON.stringify({ status: "completed", progress: 100 })
+const clean = (input      , name       )         => {
+  const originalCount=input.length;
+  const nonblank=input.filter(r=>Object.values(r).some(v=>v!==null&&v!==undefined&&String(v).trim()!==''));
+  const blank=originalCount-nonblank.length;
+  if(!nonblank.length) throw new Error(name+': no usable rows found');
+  const oldKeys=Array.from(new Set(nonblank.flatMap(r=>Object.keys(r))));
+  const usedHeaders=new Set        ();const headers=oldKeys.map((h,i)=>{const base=String(h).normalize('NFKC').replace(/\uFEFF/g,'').replace(/\s+/g,' ').trim()||('Column '+(i+1));let name=base,n=2;while(usedHeaders.has(norm(name)))name=base+'_'+n++;usedHeaders.add(norm(name));return name;});
+  const missing=nonblank.reduce((n,r)=>n+oldKeys.filter(k=>r[k]===null||r[k]===undefined||String(r[k]).trim()==='').length,0);
+  const rows=nonblank.map(r=>{
+    const out    =Object.create(null);
+    oldKeys.forEach((k,i)=>{
+      let v    =r[k]??'';
+      if(typeof v==='string') v=v.replace(/\u00a0/g,' ').trim();
+      if(v instanceof Date&&!Number.isNaN(v.getTime())) v=v.toISOString().slice(0,10);
+      out[headers[i]]=typeof v==='string'||typeof v==='number'||typeof v==='boolean'?v:String(v);
     });
-    res.status(200).json({ ok: true, jobId, persistenceEnabled, files: responseFiles, datasets: responseDatasets, message: persistenceEnabled ? "Files uploaded, extracted, parsed, and saved to Supabase." : "Files extracted and parsed by backend. Add Supabase server credentials to enable persistent storage." });
-  } catch (error) {
-    if (jobId && configured()) {
-      try { await supabaseRequest(`processing_jobs?id=eq.${jobId}`, { method: "PATCH", body: JSON.stringify({ status: "failed", error_message: String(error.message).slice(0, 1000) }) }); } catch {}
+    return out;
+  });
+  headers.forEach(h=>{
+    if(isIdField(h)||/phone|mobile|year/i.test(h)||isLabelField(h)) return;
+    const vals=rows.map(r=>r[h]).filter(v=>v!=='');
+    if(vals.length&&vals.filter(v=>num(v)!==null).length/vals.length>=.85)
+      rows.forEach(r=>{if(r[h]!==''){const n=num(r[h]);if(n!==null)r[h]=n;}});
+  });
+  const seen=new Set        (); let duplicates=0;
+  const unique=rows.filter(r=>{
+    const key=JSON.stringify(headers.map(h=>norm(r[h])));
+    if(seen.has(key)){duplicates++;return false;} seen.add(key);return true;
+  });
+  if(!unique.length) throw new Error(name+': no rows remained after cleaning');
+  return {id:randomUUID(),name,rows:unique,headers,input:originalCount,blank,duplicates,missing};
+};
+
+function csvRows(buffer,ext){
+ const used=new Set();const columns=values=>values.map((v,i)=>{const base=String(v??"").replace(/^\uFEFF/,"").trim()||"Column "+(i+1);let key=base,n=2;while(used.has(key.toLowerCase()))key=base+"_"+n++;used.add(key.toLowerCase());return key;});
+ return parseCsv(buffer,{bom:true,columns,skip_empty_lines:true,relax_column_count:false,delimiter:ext==="tsv"?"\t":","});
+}
+function workbookRows(buffer){
+ const wb=XLSX.read(buffer,{type:"buffer",cellDates:true,dense:true});
+ return wb.SheetNames.map(sheetName=>({sheetName,rows:XLSX.utils.sheet_to_json(wb.Sheets[sheetName],{defval:null,raw:false,blankrows:false})}));
+}
+function parseOne(name,buffer){
+ const ext=extOf(name);
+ if(["csv","tsv","txt"].includes(ext))return [{sheetName:null,rows:csvRows(buffer,ext)}];
+ if(["xlsx","xls","xlsm","ods"].includes(ext))return workbookRows(buffer);
+ if(["json","jsonl"].includes(ext)){
+  const txt=buffer.toString("utf8").replace(/^\uFEFF/,"");
+  const value=ext==="jsonl"?txt.split(/\r?\n/).filter(x=>x.trim()).map(x=>JSON.parse(x)):JSON.parse(txt);
+  const rows=Array.isArray(value)?value:[value];
+  if(rows.some(x=>!x||typeof x!=="object"||Array.isArray(x)))throw new Error("JSON must contain object records");
+  return [{sheetName:null,rows}];
+ }
+ throw new Error("Unsupported extension: "+ext);
+}
+async function* collectDatasets(file,buffer){
+ const filename=file.originalname;
+ if(extOf(filename)!=="zip"){if(!SUPPORTED.has(extOf(filename)))throw new Error("Unsupported file format");yield {name:filename,buffer};return;}
+ const zip=await JSZip.loadAsync(buffer);
+ const entries=Object.values(zip.files).filter(e=>!e.dir&&!e.name.startsWith("__MACOSX/")&&!e.name.split("/").includes("..")&&SUPPORTED.has(extOf(e.name)));
+ if(!entries.length)throw new Error("ZIP contains no supported dataset files");
+ if(entries.length>MAX_TABLES)throw new Error("ZIP has more than "+MAX_TABLES+" dataset files");
+ let declared=0;
+ for(const e of entries){const bytes=e._data?.uncompressedSize;if(!Number.isSafeInteger(bytes)||bytes<0||bytes>MAX_ENTRY_BYTES||(declared+=bytes)>MAX_EXPANDED_BYTES)throw new Error("ZIP size limit exceeded; split the archive or remove large compressed entries");}
+ let actual=0;
+ for(const e of entries){const bytes=await e.async("nodebuffer");actual+=bytes.length;if(bytes.length>MAX_ENTRY_BYTES||actual>MAX_EXPANDED_BYTES)throw new Error("ZIP expanded size limit exceeded");yield {name:filename+" / "+e.name,buffer:bytes};}
+}
+function analyze(tables){
+ const links=discoverLinks(tables);
+ const relationships=links.map(l=>({a:{id:l.a.id,name:l.a.name},b:{id:l.b.id,name:l.b.name},ha:l.ha,hb:l.hb,matches:l.matches,coverageA:l.coverageA,coverageB:l.coverageB,uniqueA:l.uniqueA,uniqueB:l.uniqueB,qualified:l.qualified,reason:l.reason}));
+ const datasets=tables.map(d=>({...d,rows:enrichRows(d,links),serverAnalyzed:true}));
+ return {datasets,relationships};
+}
+function checkBudget(tables){
+ let cells=0;
+ if(tables.length>MAX_TABLES)throw new Error("More than "+MAX_TABLES+" tables in one analysis");
+ for(const d of tables){cells+=d.rows.length*Math.max(1,d.headers.length);if(cells>MAX_CELLS)throw new Error("Analysis exceeds "+MAX_CELLS+" cells. Split into smaller datasets; no rows silently discarded.");}
+}
+app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.2.0",supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
+app.get("/api/status",async(_req,res)=>{
+ let cloud={ok:false,database:false,privateStorage:false};
+ if(configured()){try{cloud=await bridge({action:"ping"});}catch{}}
+ res.json({ok:true,version:"2.2.0",supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:MAX_EXPANDED_BYTES,maxEntryBytes:MAX_ENTRY_BYTES,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
+});
+app.post("/api/upload",(req,res,next)=>{
+ const size=Number(req.headers["content-length"]||0);
+ if(size>MAX_UPLOAD_BYTES+1024*1024)return res.status(413).json({error:"Upload batch too large. Maximum "+Math.floor(MAX_UPLOAD_BYTES/1024/1024)+" MB."});
+ if(activeJobs>=1)return res.status(503).json({error:"Server is processing another job. Please retry shortly."});
+ activeJobs++;
+ const release=()=>{activeJobs=Math.max(0,activeJobs-1);};
+ upload.array("files",MAX_FILES)(req,res,e=>{if(e){release();return next(e);}next();});
+},async(req,res)=>{
+ const files=req.files||[];
+ const failures=[],warnings=[],responseFiles=[],tables=[],metadata=[];
+ let cloudJobId=null,jobId=randomUUID(),cloudOk=configured();
+ try{
+  if(!files.length)return res.status(400).json({error:"Select at least one file"});
+  const size=files.reduce((sum,f)=>sum+f.size,0);
+  if(size>MAX_UPLOAD_BYTES)return res.status(413).json({error:"Upload batch size limit exceeded"});
+  if(cloudOk){try{const [job]=await dbWrite("processing_jobs",[{status:"extracting",original_file_count:files.length,total_bytes:size,progress:5}]);if(!job?.id)throw new Error("No cloud job ID");cloudJobId=job.id;jobId=job.id;}catch(e){cloudOk=false;warnings.push("Cloud job not saved: "+errMsg(e));}}
+  for(let i=0;i<files.length;i++){
+   const file=files[i];let fileId=null;let loaded=0,partial=false;
+   try{
+    const buffer=await readFile(file.path);
+    for await(const part of collectDatasets(file,buffer)){
+     try{
+      const sheets=parseOne(part.name,part.buffer);
+      for(const sheet of sheets){
+       try{
+        if(!sheet.rows.length)throw new Error("Empty sheet");
+        const displayName=part.name+(sheet.sheetName?" / "+sheet.sheetName:"");
+        const d=clean(sheet.rows,displayName);
+        checkBudget([...tables,d]);
+        tables.push(d);metadata.push({dataset:d,source:i,part:part.name,sheet:sheet.sheetName});
+        loaded++;
+       }catch(e){partial=true;failures.push({fileIndex:i,name:part.name+(sheet.sheetName?" / "+sheet.sheetName:""),message:errMsg(e)});}
+      }
+     }catch(e){partial=true;failures.push({fileIndex:i,name:part.name,message:errMsg(e)});}
     }
-    res.status(error.status || 500).json({ error: error.message || "Upload processing failed", jobId: jobId || null });
+    if(!loaded)throw new Error("No usable datasets in file");
+    if(cloudJobId){
+     try{
+      // Keep the original file private; ZIP is extracted on Render, not the phone.
+      const path=jobId+"/original/"+randomUUID()+"-"+safeName(file.originalname);
+      await storeFile(path,buffer,file.mimetype);
+      const [row]=await dbWrite("uploaded_files",[{job_id:jobId,original_name:file.originalname,storage_path:path,file_type:extOf(file.originalname),size_bytes:file.size,status:partial?"failed":"ready"}]);
+      fileId=row?.id||null;
+      if(!fileId)throw new Error("No uploaded-file ID returned");
+     }catch(e){cloudOk=false;warnings.push(file.originalname+": cloud storage not saved ("+errMsg(e)+")");}
+    }
+    responseFiles.push({fileIndex:i,name:file.originalname,bytes:file.size,extractedDatasets:loaded,status:partial?"partial":"ready",fileId});
+   }catch(e){failures.push({fileIndex:i,name:file.originalname,message:errMsg(e)});responseFiles.push({fileIndex:i,name:file.originalname,status:loaded?"partial":"failed",extractedDatasets:loaded,fileId});}
+   if(cloudJobId){try{await dbWrite("processing_jobs",{processed_file_count:i+1,progress:Math.min(85,Math.round(10+75*(i+1)/files.length))},jobId);}catch(e){cloudOk=false;warnings.push("Cloud progress update failed");}}
   }
+  if(!tables.length){if(cloudJobId)try{await dbWrite("processing_jobs",{status:"failed",error_message:"No usable tables"},jobId);}catch{}return res.status(422).json({error:"No usable datasets",files:responseFiles,errors:failures,warnings});}
+  if(cloudJobId)try{await dbWrite("processing_jobs",{status:"matching",progress:90},jobId);}catch{cloudOk=false;}
+  const analysis=analyze(tables);
+  if(cloudJobId){
+   try{
+    const rows=metadata.map(m=>({id:m.dataset.id,job_id:jobId,file_id:responseFiles.find(f=>f.fileIndex===m.source)?.fileId||null,dataset_name:m.part,sheet_name:m.sheet,row_count:m.dataset.rows.length,column_count:m.dataset.headers.length,schema_json:{columns:m.dataset.headers,cleaning:{input:m.dataset.input,blank:m.dataset.blank,duplicates:m.dataset.duplicates,missing:m.dataset.missing}},preview_json:m.dataset.rows.slice(0,20)}));
+    for(let i=0;i<rows.length;i+=10)await dbWrite("datasets",rows.slice(i,i+10));
+    const rels=analysis.relationships.filter(r=>r.qualified).map(r=>({job_id:jobId,left_dataset_id:r.a.id,right_dataset_id:r.b.id,left_column:r.ha,right_column:r.hb,relationship_type:r.uniqueA&&r.uniqueB?"one_to_one":"safe_lookup",confidence:Math.max(r.coverageA,r.coverageB),evidence_json:{shared:r.matches,leftCoverage:r.coverageA,rightCoverage:r.coverageB,uniqueA:r.uniqueA,uniqueB:r.uniqueB}}));
+    for(let i=0;i<rels.length;i+=100)await dbWrite("dataset_relationships",rels.slice(i,i+100));
+    await dbWrite("processing_jobs",{status:cloudOk?"completed":"failed",progress:100,error_message:warnings.length?warnings.join("; ").slice(0,1000):null},jobId);
+   }catch(e){cloudOk=false;warnings.push("Cloud analysis metadata not saved: "+errMsg(e));try{await dbWrite("processing_jobs",{status:"failed",error_message:"Cloud analysis metadata not fully saved"},jobId);}catch{}}
+  }
+  res.json({ok:true,jobId,processing:"server",persistenceEnabled:Boolean(cloudJobId&&cloudOk),files:responseFiles,datasets:analysis.datasets,relationships:analysis.relationships,errors:failures,warnings,message:"ZIP extracted, data cleaned and matched on Render"});
+ }catch(e){if(cloudJobId)try{await dbWrite("processing_jobs",{status:"failed",error_message:errMsg(e).slice(0,1000)},jobId);}catch{}res.status(500).json({error:errMsg(e),jobId});}
+ finally{await Promise.all(files.map(f=>unlink(f.path).catch(()=>{})));activeJobs=Math.max(0,activeJobs-1);}
 });
-app.use((error, _req, res, _next) => {
-  if (error instanceof multer.MulterError) return res.status(413).json({ error: error.message });
-  res.status(400).json({ error: error.message || "Bad request" });
+app.post("/api/match",(req,res)=>{
+ try{
+  const input=req.body?.datasets;
+  if(!Array.isArray(input)||!input.length||input.length>MAX_TABLES)throw new Error("Provide cleaned datasets");
+  const tables=input.map(d=>{if(!d||!Array.isArray(d.headers)||!Array.isArray(d.rows)||typeof d.id!=="string"||typeof d.name!=="string"||d.headers.some(h=>typeof h!=="string")||d.rows.some(r=>!r||typeof r!=="object"||Array.isArray(r)))throw new Error("Invalid dataset");const headers=d.headers;return {id:d.id,name:d.name,headers,rows:d.rows.map(r=>Object.fromEntries(headers.map(h=>[h,r[h]??""]))),input:Number(d.input)||d.rows.length,blank:Number(d.blank)||0,duplicates:Number(d.duplicates)||0,missing:Number(d.missing)||0};});
+  checkBudget(tables);res.json({ok:true,processing:"server",...analyze(tables)});
+ }catch(e){res.status(422).json({error:errMsg(e)});}
 });
-app.listen(PORT, "0.0.0.0", () => console.log(`SmartData AI backend listening on ${PORT}`));
+app.use((e,_req,res,_next)=>res.status(e instanceof multer.MulterError?413:400).json({error:errMsg(e)}));
+app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.2 listening"));
