@@ -207,8 +207,8 @@ app.post("/api/analytics",async(req,res)=>{
  finally{j.querying=false;activeJobs=Math.max(0,activeJobs-1);if(j.releaseRequested)await cleanupJob(j);}
 });
 async function startLargeJob(files,res,temporary=false){
- const job={id:randomUUID(),token:randomUUID(),status:"processing",progress:2,stage:"upload",message:"Upload received",temporary,updated:Date.now()};
- jobs.set(job.id,job);res.status(202).json({ok:true,pending:true,jobId:job.id,token:job.token,progress:2,stage:"upload"});
+ const job={id:randomUUID(),token:randomUUID(),status:"processing",progress:10,stage:"upload",message:"Upload received · preparing validation",temporary,updated:Date.now()};
+ jobs.set(job.id,job);res.status(202).json({ok:true,pending:true,jobId:job.id,token:job.token,progress:10,stage:"upload",message:job.message,temporary});
  const warnings=[],fileIds=new Map();let cloudId=null,cloudOk=!temporary&&configured();
  try{
   const old=[...jobs.values()].filter(j=>j!==job&&j.status!=="processing"&&!j.querying).sort((a,b)=>a.updated-b.updated);while(old.length>1)await cleanupJob(old.shift());
@@ -238,11 +238,11 @@ async function startLargeJob(files,res,temporary=false){
  }catch(e){job.status="failed";job.result={ok:false,error:errMsg(e),warnings,errors:[{name:"Server processing",message:errMsg(e)}]};if(cloudId)await dbWrite("processing_jobs",{status:"failed",error_message:errMsg(e).slice(0,1000)},cloudId).catch(()=>{});}
  finally{job.updated=Date.now();await Promise.all(files.map(f=>unlink(f.path).catch(()=>{})));if(!job.session&&job.dir)await rm(job.dir,{recursive:true,force:true}).catch(()=>{});activeJobs=Math.max(0,activeJobs-1);if(job.releaseRequested)await cleanupJob(job);}
 }
-app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.7.0",supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
+app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.8.0",supportedArchives:["zip","7z"],supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
 app.get("/api/status",async(_req,res)=>{
  let cloud={ok:false,database:false,privateStorage:false};
  if(configured()){try{cloud=await bridge({action:"ping"});}catch{}}
- res.json({ok:true,version:"2.7.0",supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
+ res.json({ok:true,version:"2.8.0",supportedArchives:["zip","7z"],supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
 });
 app.post("/api/upload",(req,res,next)=>{
  const size=Number(req.headers["content-length"]||0);
@@ -307,7 +307,7 @@ app.post("/api/upload",(req,res,next)=>{
     await dbWrite("processing_jobs",{status:cloudOk?"completed":"failed",progress:100,error_message:warnings.length?warnings.join("; ").slice(0,1000):null},jobId);
    }catch(e){cloudOk=false;warnings.push("Cloud analysis metadata not saved: "+errMsg(e));try{await dbWrite("processing_jobs",{status:"failed",error_message:"Cloud analysis metadata not fully saved"},jobId);}catch{}}
   }
-  res.json({ok:true,jobId,processing:"server",persistenceEnabled:Boolean(cloudJobId&&cloudOk),files:responseFiles,datasets:analysis.datasets,relationships:analysis.relationships,errors:failures,warnings,message:"ZIP extracted, data cleaned and matched on Render"});
+  res.json({ok:true,jobId,processing:"server",persistenceEnabled:Boolean(cloudJobId&&cloudOk),files:responseFiles,datasets:analysis.datasets,relationships:analysis.relationships,errors:failures,warnings,message:"ZIP/7z extracted, data cleaned and matched on Render"});
  }catch(e){if(cloudJobId)try{await dbWrite("processing_jobs",{status:"failed",error_message:errMsg(e).slice(0,1000)},jobId);}catch{}res.status(500).json({error:errMsg(e),jobId});}
  finally{await Promise.all(files.map(f=>unlink(f.path).catch(()=>{})));activeJobs=Math.max(0,activeJobs-1);}
 });
@@ -320,6 +320,6 @@ app.post("/api/match",(req,res)=>{
  }catch(e){res.status(422).json({error:errMsg(e)});}
 });
 app.use((e,_req,res,_next)=>res.status(e instanceof multer.MulterError?413:400).json({error:errMsg(e)}));
-app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.7 listening"));
+app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.8 listening"));
 
 
