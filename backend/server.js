@@ -218,7 +218,7 @@ async function startLargeJob(files,res){
   if(cloudId){
    try{
     for(const f of a.files){f.fileId=fileIds.get(f.fileIndex)||null;if(f.fileId&&f.status!=="ready")await dbWrite("uploaded_files",{status:"failed"},f.fileId);}
-    const rows=a.datasets.map(d=>({id:d.id,job_id:cloudId,file_id:fileIds.get(d.sourceIndex)||null,dataset_name:d.name,sheet_name:null,row_count:d.fullRowCount,column_count:d.headers.length,schema_json:{columns:d.headers,cleaning:{input:d.input,blank:d.blank,duplicates:d.duplicates,missing:d.missing},analytics:{...d.serverAnalytics,preview:undefined}},preview_json:d.rows.slice(0,20)}));
+    const rows=a.datasets.map(d=>({id:d.id,job_id:cloudId,file_id:fileIds.get(d.sourceIndex)||null,dataset_name:d.name,sheet_name:null,row_count:d.fullRowCount,column_count:d.headers.length,schema_json:{columns:d.headers,cleaning:{input:d.input,blank:d.blank,duplicates:d.duplicates,missing:d.missing},analytics:{...d.serverAnalytics,preview:undefined},connectedReport:d.connectedReport??undefined},preview_json:d.rows.slice(0,20)}));
     for(let i=0;i<rows.length;i+=5)await dbWrite("datasets",rows.slice(i,i+5));
     const rels=a.relationships.filter(r=>r.qualified).map(r=>({job_id:cloudId,left_dataset_id:r.a.id,right_dataset_id:r.b.id,left_column:r.ha,right_column:r.hb,relationship_type:r.uniqueA&&r.uniqueB?"one_to_one":"safe_lookup",confidence:Math.max(r.coverageA,r.coverageB),evidence_json:{shared:r.matches,leftCoverage:r.coverageA,rightCoverage:r.coverageB,uniqueA:r.uniqueA,uniqueB:r.uniqueB}}));
     for(let i=0;i<rels.length;i+=100)await dbWrite("dataset_relationships",rels.slice(i,i+100));
@@ -229,11 +229,11 @@ async function startLargeJob(files,res){
  }catch(e){job.status="failed";job.result={ok:false,error:errMsg(e),warnings,errors:[{name:"Server processing",message:errMsg(e)}]};if(cloudId)await dbWrite("processing_jobs",{status:"failed",error_message:errMsg(e).slice(0,1000)},cloudId).catch(()=>{});}
  finally{job.updated=Date.now();await Promise.all(files.map(f=>unlink(f.path).catch(()=>{})));if(!job.session&&job.dir)await rm(job.dir,{recursive:true,force:true}).catch(()=>{});activeJobs=Math.max(0,activeJobs-1);}
 }
-app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.3.0",supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
+app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.4.0",supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
 app.get("/api/status",async(_req,res)=>{
  let cloud={ok:false,database:false,privateStorage:false};
  if(configured()){try{cloud=await bridge({action:"ping"});}catch{}}
- res.json({ok:true,version:"2.3.0",supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
+ res.json({ok:true,version:"2.4.0",supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
 });
 app.post("/api/upload",(req,res,next)=>{
  const size=Number(req.headers["content-length"]||0);
@@ -244,7 +244,7 @@ app.post("/api/upload",(req,res,next)=>{
  upload.array("files",MAX_FILES)(req,res,e=>{if(e){release();return next(e);}next();});
 },async(req,res)=>{
  const files=req.files||[];
- if(files.length&&files.reduce((n,f)=>n+f.size,0)<=MAX_UPLOAD_BYTES&&files.some(f=>extOf(f.originalname)==="zip"||extOf(f.originalname)==="parquet"||f.size>5*1024*1024))return startLargeJob(files,res);
+ if(files.length&&files.reduce((n,f)=>n+f.size,0)<=MAX_UPLOAD_BYTES&&files.every(f=>SUPPORTED.has(extOf(f.originalname))||["zip","parquet"].includes(extOf(f.originalname))))return startLargeJob(files,res);
  const failures=[],warnings=[],responseFiles=[],tables=[],metadata=[];
  let cloudJobId=null,jobId=randomUUID(),cloudOk=configured();
  try{
@@ -311,5 +311,5 @@ app.post("/api/match",(req,res)=>{
  }catch(e){res.status(422).json({error:errMsg(e)});}
 });
 app.use((e,_req,res,_next)=>res.status(e instanceof multer.MulterError?413:400).json({error:errMsg(e)}));
-app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.3 listening"));
+app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.4 listening"));
 
