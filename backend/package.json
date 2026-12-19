@@ -12,13 +12,12 @@
   },
   "dependencies": {
     "cors": "^2.8.5",
-    "csv-parse": "^5.6.0",
+    "csv-parse": "7.0.3",
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
-    "file-type": "^19.6.0",
     "helmet": "^8.0.0",
     "jszip": "^3.10.1",
-    "multer": "^1.4.5-lts.1",
-    "xlsx": "^0.18.5"
+    "multer": "2.5.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   }
 }
