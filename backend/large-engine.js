@@ -73,7 +73,7 @@ async function sniffCsv(path,format){
 }
 async function csvSource(path,format,compat=false){
  const {delimiter,utf16}=await sniffCsv(path,format),enc=utf16?", encoding='utf-16'":"";
- const opts="header=true, all_varchar=true, auto_detect=true, sample_size=20480, parallel=false, maximum_line_size=16777216, delim="+qs(delimiter)+", "+(compat?"null_padding=true, strict_mode=false":"null_padding=false, strict_mode=true")+enc;
+ const opts="header=true, all_varchar=true, auto_detect=true, sample_size=20480, parallel=false, maximum_line_size=16777216, delim="+qs(delimiter)+", quote="+qs('"')+", escape="+qs('"')+", "+(compat?"null_padding=true, strict_mode=false":"null_padding=false, strict_mode=true")+enc;
  return "read_csv("+qs(path)+", "+opts+")";
 }
 const resourceError=e=>/out of memory|memory limit|disk space|no space|permission denied|temp directory|exceeds|empty|column count|limit reached/i.test(String(e?.message||e));
@@ -93,22 +93,23 @@ async function csvCompatible(c,path,name,format,index,sourceIndex,dir,warnings,o
  let first;
  try{return await ingest(c,await csvSource(path,format),name,index,sourceIndex);}catch(e){if(resourceError(e))throw e;first=e;}
  onProgress?.("Retrying a CSV with compatibility mode",48);
- // Strict streaming parser: accept quoted multiline values and pad short rows, but never discard malformed records.
+ // Preserve quoted multiline records; only known-width extra-field records are skipped, with an exact count. Unrecoverable quote errors isolate the table.
  const tmp=join(dir,randomUUID()+".csv");
  try{
   const {delimiter,utf16,be}=await sniffCsv(path,format);
   const decoder=new TextDecoder(utf16?(be?"utf-16be":"utf-16le"):"utf-8",{fatal:true});
   const decode=new Transform({transform(chunk,_enc,cb){try{cb(null,decoder.decode(chunk,{stream:true}));}catch(e){cb(e);}},flush(cb){try{cb(null,decoder.decode());}catch(e){cb(e);}}});
-  let width=0;
+  let width=0,skipped=0,padded=0;
   const serializer=new Transform({writableObjectMode:true,transform(row,_enc,cb){try{
    if(!width)width=row.length;
-   if(row.length>width)throw Error("CSV_RECORD_INCONSISTENT_FIELDS_LENGTH");
+   if(row.length>width){skipped++;return cb();}
+   if(row.length<width)padded++;
    const values=Array.from({length:width},(_,i)=>String(row[i]??""));
    cb(null,values.map(v=>'"'+v.replaceAll('"','""')+'"').join(",")+"\r\n");
   }catch(e){cb(e);}}});
-  await pipeline(createReadStream(path),decode,csvStream({bom:true,delimiter,relax_column_count_less:true,skip_empty_lines:false,max_record_size:16*MiB}),serializer,createWriteStream(tmp,{mode:0o600,flags:"wx"}));
+  await pipeline(createReadStream(path),decode,csvStream({bom:true,delimiter,relax_column_count_less:true,relax_column_count_more:true,skip_empty_lines:false,max_record_size:16*MiB}),serializer,createWriteStream(tmp,{mode:0o600,flags:"wx"}));
   const t=await ingest(c,await csvSource(tmp,"csv",false),name,index,sourceIndex);
-  warnings.push(name+": imported using CSV compatibility mode. Quoted and multiline fields were preserved, short rows padded; no rows were skipped.");return t;
+  warnings.push(name+": imported using CSV compatibility mode. "+padded+" short rows padded; "+skipped+" extra-field rows skipped. Quoted and multiline fields preserved.");t.skippedRows=skipped;return t;
  }catch(e){if(resourceError(e))throw e;throw Error(friendlyError(first,"csv"));}
  finally{await unlink(tmp).catch(()=>{});}
 }
@@ -139,10 +140,21 @@ async function discover(c,tables,progress){
   for(const h of a.headers)for(const k of b.headers){
    if(!candidate(a,b,h,k))continue;
    if(++tested>300)return {links,warning:"Relationship scan safety limit: 300 candidate column pairs. Split the datasets if more links are required."};
-   const x=await keys(a,h),y=await keys(b,k),matches=await count(c,"SELECT count(*) n FROM "+x.k+" a INNER JOIN "+y.k+" b USING(k)");
+   const x=await keys(a,h),y=await keys(b,k);
+   const counts=(await query(c,"SELECT count(*) n,coalesce(sum(a.n),0) matched_a,coalesce(sum(b.n),0) matched_b FROM "+x.k+" a INNER JOIN "+y.k+" b USING(k)"))[0];
+   const matches=number(counts.n),matchedRowsA=number(counts.matched_a),matchedRowsB=number(counts.matched_b),unmatchedRowsA=a.fullRowCount-matchedRowsA,unmatchedRowsB=b.fullRowCount-matchedRowsB;
    const coverageA=matches/Math.max(1,x.size),coverageB=matches/Math.max(1,y.size),generic=!semantic(h)||!semantic(k),singleton=matches===1&&x.size===1&&y.size===1&&!generic;
    const qualified=(matches>=2||singleton)&&Math.max(coverageA,coverageB)>=(generic?.8:isId(h)?.5:.6)&&(x.unique||y.unique);
-   links.push({a:compactMeta(a),b:compactMeta(b),ha:h,hb:k,matches,coverageA,coverageB,uniqueA:x.unique,uniqueB:y.unique,qualified,aggregateOnly:!qualified&&postal(h)&&postal(k)&&matches>0&&Math.max(coverageA,coverageB)>=.5,reason:qualified?"Matched":postal(h)&&postal(k)&&matches>0?"Shared postal keys; aggregate only (never multiply rows)":!matches?"No shared values":!x.unique&&!y.unique?"Many-to-many: review required":matches<2&&!singleton?"Too few shared values":"Low value overlap"});
+   let joinPreview,previewKind;
+   if(matches>0){
+    // Preview is bounded and only uses a safe lookup join. Many-to-many pairs show key frequencies instead of multiplying rows.
+    if(qualified){
+     const leftFields=[h,...a.headers.filter(v=>v!==h&&isLabel(v)&&!isId(v)).slice(0,2)],rightFields=[k,...b.headers.filter(v=>v!==k&&isLabel(v)&&!isId(v)).slice(0,2)];
+     const cols=[...leftFields.map(v=>"left("+ "cast(a."+qi(v)+" as varchar),160) AS "+qi("Left · "+v)),...rightFields.map(v=>"left(cast(b."+qi(v)+" as varchar),160) AS "+qi("Right · "+v))];
+     try{joinPreview=await query(c,"SELECT "+cols.join(",")+" FROM "+a.table+" a JOIN "+b.table+" b ON "+normalized("a."+qi(h))+"="+normalized("b."+qi(k))+" WHERE "+normalized("a."+qi(h))+"<>'' LIMIT 5");previewKind="joined";}catch{}
+    }else if(!x.unique&&!y.unique){joinPreview=await query(c,"SELECT left(a.k,160) AS "+qi("Shared key")+",a.n AS "+qi("Left rows")+",b.n AS "+qi("Right rows")+" FROM "+x.k+" a JOIN "+y.k+" b USING(k) LIMIT 5");previewKind="key-counts";}
+   }
+   links.push({a:compactMeta(a),b:compactMeta(b),ha:h,hb:k,matches,coverageA,coverageB,matchedRowsA,matchedRowsB,unmatchedRowsA,unmatchedRowsB,totalRowsA:a.fullRowCount,totalRowsB:b.fullRowCount,joinPreview,previewKind,uniqueA:x.unique,uniqueB:y.unique,qualified,aggregateOnly:!qualified&&postal(h)&&postal(k)&&matches>0&&Math.max(coverageA,coverageB)>=.5,reason:qualified?"Matched":postal(h)&&postal(k)&&matches>0?"Shared postal keys; aggregate only (never multiply rows)":!matches?"No shared values":!x.unique&&!y.unique?"Many-to-many: review required":matches<2&&!singleton?"Too few shared values":"Low value overlap"});
   }
   if(tested%20===0)progress?.("Matching dataset relationships",70);
  }
@@ -223,7 +235,8 @@ async function aggregate(c,d,options={}){
  const search=String(options.search||"").trim().slice(0,100);
  if(search){where.push("("+d.displayHeaders.map(h=>"contains(lower(coalesce(cast("+qi(h)+" as varchar),'')),lower("+qs(search)+"))").join(" OR ")+")");filters.push("Search: "+search);}
  const filter=where.length?" WHERE "+where.join(" AND "):"";
- const total=(await query(c,"SELECT count(*) n,"+expression+" AS total"+(isNumeric?",count("+value+") numeric_count,avg("+value+") mean,min("+value+") min_value,max("+value+") max_value,stddev_pop("+value+") stddev":"")+" FROM "+d.view+filter))[0];
+ const missingTerms=filter?quality.map((f,i)=>",count(*) FILTER (WHERE "+qi(f.name)+" IS NULL) AS missing_"+i).join(""):"";
+ const total=(await query(c,"SELECT count(*) n,"+expression+" AS total"+missingTerms+(isNumeric?",count("+value+") numeric_count,avg("+value+") mean,min("+value+") min_value,max("+value+") max_value,stddev_pop("+value+") stddev":"")+" FROM "+d.view+filter))[0];
  const scalar=v=>v==null?null:number(v),records=number(total.n);
  const statistics=isNumeric?{count:number(total.numeric_count),mean:scalar(total.mean),min:scalar(total.min_value),max:scalar(total.max_value),stddev:scalar(total.stddev)}:null;
  const scope={filtered:where.length>0,records,totalRows:d.fullRowCount,filters,rankCount:limit,rankMode:mode==="ASC"?"bottom":"top",trendGrain};
@@ -233,9 +246,19 @@ async function aggregate(c,d,options={}){
  const ranking=groups.find(g=>/seller|product|customer|category|item|name/i.test(g.column))||groups[0]||{column:"",labels:[],values:[],groupCount:0};
  let trend={labels:[],values:[],groupCount:0,aggregationLabel};
  if(dateColumn){const date=dateVal(qi(dateColumn));const f=filter?(filter+" AND "):" WHERE ";const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+f+date+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 24");data.reverse();trend={labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel};}
+ const fnum=v=>number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
+ const keyInsights=[fnum(records)+" clean records "+(scope.filtered?"match the applied filters":"are in this dataset")+(scope.filtered?" out of "+fnum(d.fullRowCount)+".":".")];
+ const first=groups.find(g=>g.labels.length);
+ if(first){const ranked=mode==="ASC"?"Lowest":"Highest";keyInsights.push(ranked+" "+aggregationLabel+" by "+first.column+": "+first.labels[0]+" ("+fnum(first.values[0])+"). Ranked across "+fnum(first.groupCount)+" groups.");}
+ if(trend.values.length>1){const peak=Math.max(...trend.values),at=trend.values.indexOf(peak),last=trend.values.at(-1),prior=trend.values.at(-2);keyInsights.push("Among the "+trend.values.length+" displayed dated periods, "+trend.labels[at]+" peaks at "+fnum(peak)+". Latest period "+trend.labels.at(-1)+": "+fnum(last)+" vs "+fnum(prior)+" previously (change "+fnum(last-prior)+").");}
+ const scopedMissing=quality.map((f,i)=>({name:f.name,missing:filter?number(total["missing_"+i]):f.missing})).sort((a,b)=>b.missing-a.missing);
+ if(records&&scopedMissing.length){const m=scopedMissing[0];keyInsights.push(m.missing?m.name+" has the most missing values: "+fnum(m.missing)+" of "+fnum(records)+" matching records ("+fnum(m.missing/records*100)+"%).":"No missing cells in the profiled fields for this scope.");}
+ if(statistics&&statistics.count>=5&&statistics.stddev>0&&statistics.mean!=null){const outliers=await count(c,"SELECT count(*) n FROM "+d.view+(filter?filter+" AND ":" WHERE ")+"abs("+value+" - ("+statistics.mean+")) >= "+(3*statistics.stddev));keyInsights.push(fnum(outliers)+" of "+fnum(statistics.count)+" valid "+metric+" values are at least 3 population standard deviations from the filtered mean (screening rule, not proof of an error).");}
+ if(keyInsights.length<3&&records){keyInsights.push("Applied calculation: "+aggregationLabel+" = "+(total.total==null?"not available":fnum(total.total))+".");}
+ if(!records)keyInsights.push("No data falls within these filters. Clear or widen the selection to compare values.");
  const page=Math.max(0,Math.min(Math.max(0,Math.ceil(records/100)-1),Math.floor(Number(options.page)||0)));
  const preview=await query(c,"SELECT * FROM "+d.view+filter+" LIMIT 100 OFFSET "+page*100);
- return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,quality,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,groups,ranking,trend,preview,page};
+ return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,quality,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,keyInsights,groups,ranking,trend,preview,page};
 }
 const field=(d,h)=>d?.headers.find(x=>safeKey(x)===h);
 const has=(d,...hs)=>hs.every(h=>field(d,h));
@@ -316,7 +339,14 @@ async function connectedReport(c,m,options={}){
  if(r.orders>0)insights.push({title:"Basket size",detail:(number(r.items)/number(r.orders)).toFixed(2)+" line items per order across the selected orders."});
  if(m.hasReviews&&r.rating!=null)insights.push({title:"Customer feedback",detail:number(r.rating).toFixed(2)+" average review score from "+number(r.reviews)+" scored reviews."});
  if(r.delivery!=null)insights.push({title:"Delivery",detail:number(r.delivery).toFixed(1)+" days average for valid delivered orders."});
- return {...m,schemaVersion:25,scope:reportScope,kpis,charts,insights,filters:{grain,trendGrain:trend,state:m.states.includes(options.state)?options.state:"",status:m.statuses.includes(options.status)?options.status:"",rankCount:limit,rankMode:options.rankMode||"top"},notes:"Amounts are source units, across all selected order statuses. Orders with no matching items do not contribute to item sales. Payments and item sales are shown separately."};
+ const fnum=v=>number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
+ const keyInsights=[fnum(r.orders)+" of "+fnum(allOrders)+" connected orders are in the selected scope."];
+ const top=charts.find(ch=>!ch.trend&&ch.labels.length);if(top)keyInsights.push((mode==="ASC"?"Lowest":"Highest")+" displayed group in "+top.title+": "+top.labels[0]+" ("+fnum(top.values[0])+").");
+ if(tr.length>1){const peak=tr.reduce((a,b)=>number(a.val)>=number(b.val)?a:b);keyInsights.push("Among the latest "+tr.length+" displayed periods, "+String(peak.label).slice(0,10)+" has the highest item sales ("+fnum(peak.val)+"); latest period: "+fnum(tr.at(-1).val)+".");}
+ if(r.orders>0)keyInsights.push(fnum(number(r.items)/number(r.orders))+" matched line items per selected order.");
+ if(m.hasReviews&&r.rating!=null)keyInsights.push("Average review score: "+fnum(r.rating)+" from "+fnum(r.reviews)+" scored reviews.");
+ if(!r.orders)keyInsights.push("No matching orders. Adjust the connected filters.");
+ return {...m,schemaVersion:25,scope:reportScope,kpis,charts,insights,keyInsights:keyInsights.slice(0,5),filters:{grain,trendGrain:trend,state:m.states.includes(options.state)?options.state:"",status:m.statuses.includes(options.status)?options.status:"",rankCount:limit,rankMode:options.rankMode||"top"},notes:"Amounts are source units, across all selected order statuses. Orders with no matching items do not contribute to item sales. Payments and item sales are shown separately."};
 }
 
 export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgress}){
@@ -328,10 +358,10 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
    const f=files[i];let loaded=0,partial=false;
    const handle=async(path,name,format,size)=>{
     try{
-     onProgress?.("Reading "+name,10+Math.floor(i/Math.max(1,files.length)*50));
+     onProgress?.("Validating "+name,25+Math.floor(i/Math.max(1,files.length)*30),"validate");
      if(tables.length>=MAX_TABLES)throw Error("Analysis table limit reached (100)");
      if(["csv","tsv","txt","parquet","json","jsonl"].includes(format)){
-      const t=["csv","tsv","txt"].includes(format)?await csvCompatible(c,path,name,format,tableIndex++,i,dir,warnings,onProgress):await ingest(c,format==="parquet"?"read_parquet("+qs(path)+")":"read_json_auto("+qs(path)+")",name,tableIndex++,i);tables.push(t);loaded++;return;
+      const t=["csv","tsv","txt"].includes(format)?await csvCompatible(c,path,name,format,tableIndex++,i,dir,warnings,onProgress):await ingest(c,format==="parquet"?"read_parquet("+qs(path)+")":"read_json_auto("+qs(path)+")",name,tableIndex++,i);tables.push(t);loaded++;if(t.skippedRows){partial=true;errors.push({fileIndex:i,name,message:t.skippedRows+" malformed extra-field CSV records were skipped; readable rows retained."});}onProgress?.("Cleaned "+name,45+Math.floor(i/Math.max(1,files.length)*15),"clean");return;
      }
      if(size>30*MiB)throw Error("Large Excel worksheet exceeds 30 MB parser safety limit. Convert that worksheet to CSV.");
      const buffer=await readFile(path),sheets=parseOne(name,buffer);
@@ -344,18 +374,18 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
      }
     }catch(e){partial=true;errors.push({fileIndex:i,name,message:friendlyError(e,format)});}
    };
-   try{if(ext(f.originalname)==="zip")await archive(f.path,f.originalname,dir,budget,handle);else if(SUPPORTED.has(ext(f.originalname)))await handle(f.path,f.originalname,ext(f.originalname),f.size);else throw Error("Unsupported file format");}
+   try{if(ext(f.originalname)==="zip"){onProgress?.("Extracting ZIP "+f.originalname,15+Math.floor(i/Math.max(1,files.length)*15),"extract");await archive(f.path,f.originalname,dir,budget,handle);}else if(SUPPORTED.has(ext(f.originalname)))await handle(f.path,f.originalname,ext(f.originalname),f.size);else throw Error("Unsupported file format");}
    catch(e){partial=true;errors.push({fileIndex:i,name:f.originalname,message:friendlyError(e,ext(f.originalname))});}
    if(!loaded&&!errors.some(e=>e.fileIndex===i))errors.push({fileIndex:i,name:f.originalname,message:"Archive has no supported tables"});
    responseFiles.push({fileIndex:i,name:f.originalname,bytes:f.size,extractedDatasets:loaded,status:loaded?(partial?"partial":"ready"):"failed"});
   }
   if(!tables.length)return {datasets:[],relationships:[],errors,warnings,files:responseFiles,session:null};
-  onProgress?.("Matching all cleaned tables on server",65);
+  onProgress?.("Matching all cleaned tables on server",65,"match");
   const {links,warning}=await discover(c,tables,onProgress);if(warning)warnings.push(warning);
-  let model=null,connected=null;try{onProgress?.("Building connected multi-table business model",72);model=await buildConnected(c,tables,links);if(model)connected=await connectedReport(c,model);}catch(e){warnings.push("A connected business model could not be validated; individual source analysis is still available.");model=null;}
+  let model=null,connected=null;try{onProgress?.("Building connected multi-table business model",72,"match");model=await buildConnected(c,tables,links);if(model)connected=await connectedReport(c,model);}catch(e){warnings.push("A connected business model could not be validated; individual source analysis is still available.");model=null;}
   const datasets=[];
   for(let i=0;i<tables.length;i++){
-   const d=tables[i];onProgress?.("Building full-data insights: "+d.name,75+Math.floor(i/tables.length*20));
+   const d=tables[i];onProgress?.("Building full-data insights: "+d.name,75+Math.floor(i/tables.length*20),"chart");
    const {sql,headers}=viewSQL(d,tables,links);d.displayHeaders=headers;d.view="view_"+i;await c.run("CREATE VIEW "+d.view+" AS "+sql);
    d.profile=await profile(c,d);
    const analysis=await aggregate(c,d);
