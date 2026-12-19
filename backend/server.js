@@ -7,8 +7,11 @@ import JSZip from "jszip";
 import * as XLSX from "xlsx";
 import { parse as parseCsv } from "csv-parse/sync";
 import { randomUUID } from "node:crypto";
-import { readFile, unlink } from "node:fs/promises";
+import { readFile, unlink, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createReadStream } from "node:fs";
+import { runLargeAnalysis, queryLargeAnalytics } from "./large-engine.js";
 const app=express();
 const PORT=Number(process.env.PORT||10000);
 const SUPABASE_URL=(process.env.SUPABASE_URL||"").replace(/\/$/,"");
@@ -27,9 +30,9 @@ const extOf=(s="")=>s.toLowerCase().split(".").pop()||"";
 const errMsg=e=>e instanceof Error?e.message:"Processing error";
 app.set("trust proxy",1);
 app.use(helmet({crossOriginResourcePolicy:{policy:"cross-origin"}}));
-app.use(cors({origin(origin,cb){return !origin||origin===FRONTEND_ORIGIN?cb(null,true):cb(new Error("Origin not allowed"));},methods:["GET","POST","OPTIONS"],allowedHeaders:["Content-Type","Authorization","apikey"]}));
+app.use(cors({origin(origin,cb){return !origin||origin===FRONTEND_ORIGIN?cb(null,true):cb(new Error("Origin not allowed"));},methods:["GET","POST","OPTIONS"],allowedHeaders:["Content-Type","Authorization","apikey","X-SmartData-Job-Token"]}));
 app.use(express.json({limit:"25mb"}));
-app.use(rateLimit({windowMs:60000,limit:15,standardHeaders:"draft-7",legacyHeaders:false}));
+app.use(rateLimit({windowMs:60000,limit:30,skip:req=>req.path.startsWith("/api/jobs/"),standardHeaders:"draft-7",legacyHeaders:false}));
 const upload=multer({storage:multer.diskStorage({destination:tmpdir(),filename(_req,_file,cb){cb(null,"smartdata-upload-"+randomUUID());}}),limits:{fileSize:MAX_UPLOAD_BYTES,files:MAX_FILES,fields:2,fieldSize:1024}});
 let activeJobs=0;
 async function bridge(body){
@@ -41,10 +44,10 @@ async function bridge(body){
 async function dbWrite(table,rows,id){
  return bridge({action:"write",table,method:id?"PATCH":"POST",rows,id});
 }
-async function storeFile(path,buffer,mime){
+async function storeFile(path,buffer,mime,size){
  const {signedUrl}=await bridge({action:"sign",path});
  if(typeof signedUrl!=="string"||new URL(signedUrl).origin!==new URL(SUPABASE_URL).origin)throw new Error("Invalid storage upload URL");
- const response=await fetch(signedUrl,{method:"PUT",headers:{"Content-Type":mime||"application/octet-stream","x-upsert":"false"},body:buffer,signal:AbortSignal.timeout(60000)});
+ const response=await fetch(signedUrl,{method:"PUT",headers:{"Content-Type":mime||"application/octet-stream","x-upsert":"false"},body:buffer,...(size?{duplex:"half",headers:{"Content-Type":mime||"application/octet-stream","x-upsert":"false","Content-Length":String(size)}}:{}),signal:AbortSignal.timeout(120000)});
  if(!response.ok)throw new Error("Supabase Storage HTTP "+response.status);
 }
                                                      
@@ -176,11 +179,61 @@ function checkBudget(tables){
  if(tables.length>MAX_TABLES)throw new Error("More than "+MAX_TABLES+" tables in one analysis");
  for(const d of tables){cells+=d.rows.length*Math.max(1,d.headers.length);if(cells>MAX_CELLS)throw new Error("Analysis exceeds "+MAX_CELLS+" cells. Split into smaller datasets; no rows silently discarded.");}
 }
-app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.2.0",supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
+const jobs=new Map();
+const cleanupJob=async job=>{jobs.delete(job.id);if(job.dir)await rm(job.dir,{recursive:true,force:true}).catch(()=>{});};
+const authorized=(req,job)=>job&&req.get("X-SmartData-Job-Token")===job.token;
+setInterval(()=>{for(const j of jobs.values())if(j.status!=="processing"&&!j.querying&&Date.now()-j.updated>30*60*1000)void cleanupJob(j);},60000).unref();
+app.get("/api/jobs/:id",rateLimit({windowMs:60000,limit:60}), (req,res)=>{
+ const j=jobs.get(req.params.id);if(!authorized(req,j))return res.status(404).json({error:"Job expired or not found. Upload again."});
+ if(j.status==="processing")return res.json({ok:true,pending:true,progress:j.progress,message:j.message});
+ if(j.status==="failed")return res.status(422).json(j.result);
+ j.updated=Date.now();res.json(j.result);
+});
+app.post("/api/analytics",async(req,res)=>{
+ const j=jobs.get(req.body?.jobId);if(!authorized(req,j)||!j.session)return res.status(410).json({error:"Analysis session expired. Re-upload original files for live filters."});
+ if(activeJobs||j.querying)return res.status(503).json({error:"Server busy. Try applying filters again."});
+ j.querying=true;activeJobs++;
+ try{const analytics=await queryLargeAnalytics(j.session,req.body.datasetId,req.body.options||{});j.updated=Date.now();res.json({ok:true,analytics});}
+ catch(e){res.status(422).json({error:errMsg(e)});}
+ finally{j.querying=false;activeJobs=Math.max(0,activeJobs-1);}
+});
+async function startLargeJob(files,res){
+ const job={id:randomUUID(),token:randomUUID(),status:"processing",progress:2,message:"Upload received",updated:Date.now()};
+ jobs.set(job.id,job);res.status(202).json({ok:true,pending:true,jobId:job.id,token:job.token,progress:2});
+ const warnings=[],fileIds=new Map();let cloudId=null,cloudOk=configured();
+ try{
+  const old=[...jobs.values()].filter(j=>j!==job&&j.status!=="processing"&&!j.querying).sort((a,b)=>a.updated-b.updated);while(old.length>1)await cleanupJob(old.shift());
+  job.dir=await mkdtemp(join(tmpdir(),"smartdata-analysis-"));
+  if(cloudOk)try{
+   const [r]=await dbWrite("processing_jobs",[{status:"extracting",original_file_count:files.length,total_bytes:files.reduce((a,f)=>a+f.size,0),progress:5}]);cloudId=r.id;
+  }catch(e){cloudOk=false;warnings.push("Cloud job: "+errMsg(e));}
+  // Store original private files before parsing, including unreadable ones.
+  if(cloudId)for(let i=0;i<files.length;i++){const f=files[i];try{
+   job.message="Saving original "+f.originalname+" to private storage";
+   const path=cloudId+"/original/"+randomUUID()+"-"+safeName(f.originalname);
+   await storeFile(path,createReadStream(f.path),f.mimetype,f.size);
+   const [r]=await dbWrite("uploaded_files",[{job_id:cloudId,original_name:f.originalname,storage_path:path,file_type:extOf(f.originalname),size_bytes:f.size,status:"ready"}]);fileIds.set(i,r.id);
+  }catch(e){cloudOk=false;warnings.push(f.originalname+": private storage save failed ("+errMsg(e)+")");}}
+  const a=await runLargeAnalysis({files,dir:job.dir,jobId:job.id,token:job.token,parseOne,onProgress:(message,progress)=>{job.message=message;job.progress=progress;}});
+  if(cloudId){
+   try{
+    for(const f of a.files){f.fileId=fileIds.get(f.fileIndex)||null;if(f.fileId&&f.status!=="ready")await dbWrite("uploaded_files",{status:"failed"},f.fileId);}
+    const rows=a.datasets.map(d=>({id:d.id,job_id:cloudId,file_id:fileIds.get(d.sourceIndex)||null,dataset_name:d.name,sheet_name:null,row_count:d.fullRowCount,column_count:d.headers.length,schema_json:{columns:d.headers,cleaning:{input:d.input,blank:d.blank,duplicates:d.duplicates,missing:d.missing},analytics:{...d.serverAnalytics,preview:undefined}},preview_json:d.rows.slice(0,20)}));
+    for(let i=0;i<rows.length;i+=5)await dbWrite("datasets",rows.slice(i,i+5));
+    const rels=a.relationships.filter(r=>r.qualified).map(r=>({job_id:cloudId,left_dataset_id:r.a.id,right_dataset_id:r.b.id,left_column:r.ha,right_column:r.hb,relationship_type:r.uniqueA&&r.uniqueB?"one_to_one":"safe_lookup",confidence:Math.max(r.coverageA,r.coverageB),evidence_json:{shared:r.matches,leftCoverage:r.coverageA,rightCoverage:r.coverageB,uniqueA:r.uniqueA,uniqueB:r.uniqueB}}));
+    for(let i=0;i<rels.length;i+=100)await dbWrite("dataset_relationships",rels.slice(i,i+100));
+    await dbWrite("processing_jobs",{status:a.datasets.length&&cloudOk?"completed":"failed",processed_file_count:files.length,progress:100,error_message:[...a.errors.map(x=>x.name+": "+x.message),...warnings].join("; ").slice(0,1000)||null},cloudId);
+   }catch(e){cloudOk=false;warnings.push("Cloud metadata: "+errMsg(e));}
+  }
+  job.session=a.session;job.status=a.datasets.length?"completed":"failed";job.result={ok:!!a.datasets.length,error:a.datasets.length?undefined:"No usable datasets",jobId:job.id,processing:"server",persistenceEnabled:!!(cloudId&&cloudOk),files:a.files,datasets:a.datasets,relationships:a.relationships,errors:a.errors,warnings:[...warnings,...a.warnings]};
+ }catch(e){job.status="failed";job.result={ok:false,error:errMsg(e),warnings,errors:[{name:"Server processing",message:errMsg(e)}]};if(cloudId)await dbWrite("processing_jobs",{status:"failed",error_message:errMsg(e).slice(0,1000)},cloudId).catch(()=>{});}
+ finally{job.updated=Date.now();await Promise.all(files.map(f=>unlink(f.path).catch(()=>{})));if(!job.session&&job.dir)await rm(job.dir,{recursive:true,force:true}).catch(()=>{});activeJobs=Math.max(0,activeJobs-1);}
+}
+app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.3.0",supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
 app.get("/api/status",async(_req,res)=>{
  let cloud={ok:false,database:false,privateStorage:false};
  if(configured()){try{cloud=await bridge({action:"ping"});}catch{}}
- res.json({ok:true,version:"2.2.0",supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:MAX_EXPANDED_BYTES,maxEntryBytes:MAX_ENTRY_BYTES,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
+ res.json({ok:true,version:"2.3.0",supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
 });
 app.post("/api/upload",(req,res,next)=>{
  const size=Number(req.headers["content-length"]||0);
@@ -191,6 +244,7 @@ app.post("/api/upload",(req,res,next)=>{
  upload.array("files",MAX_FILES)(req,res,e=>{if(e){release();return next(e);}next();});
 },async(req,res)=>{
  const files=req.files||[];
+ if(files.length&&files.reduce((n,f)=>n+f.size,0)<=MAX_UPLOAD_BYTES&&files.some(f=>extOf(f.originalname)==="zip"||extOf(f.originalname)==="parquet"||f.size>5*1024*1024))return startLargeJob(files,res);
  const failures=[],warnings=[],responseFiles=[],tables=[],metadata=[];
  let cloudJobId=null,jobId=randomUUID(),cloudOk=configured();
  try{
@@ -257,4 +311,5 @@ app.post("/api/match",(req,res)=>{
  }catch(e){res.status(422).json({error:errMsg(e)});}
 });
 app.use((e,_req,res,_next)=>res.status(e instanceof multer.MulterError?413:400).json({error:errMsg(e)}));
-app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.2 listening"));
+app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.3 listening"));
+
