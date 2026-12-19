@@ -1,5 +1,6 @@
 import { DuckDBInstance } from "@duckdb/node-api";
 import yauzl from "yauzl";
+import { readSevenZip } from "./archive-7z.js";
 import { parse as csvStream } from "csv-parse";
 import { parse as parseCsvHeader } from "csv-parse/sync";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -9,7 +10,8 @@ import { Transform } from "node:stream";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 const MiB=1024*1024, MAX_EXPANDED=700*MiB, MAX_ENTRY=500*MiB, MAX_TABLES=100, MAX_COLS=250;
-const SUPPORTED=new Set(["csv","tsv","txt","parquet","xlsx","xls","xlsm","ods","json","jsonl","zip"]);
+const SUPPORTED=new Set(["csv","tsv","txt","parquet","xlsx","xls","xlsm","ods","json","jsonl","zip","7z"]);
+const archiveType=format=>format==="zip"||format==="7z";
 const ext=s=>s.toLowerCase().split(".").pop();
 const qi=s=>'"'+String(s).replaceAll('"','""')+'"';
 const qs=s=>"'"+String(s).replaceAll("'","''")+"'";
@@ -30,10 +32,25 @@ const candidate=(a,b,h,k)=>{if(postal(h)&&postal(k))return true;const x=entityKe
 const normalized=(col)=>"lower(trim(cast("+col+" as varchar)))";
 const textValue=col=>"nullif(trim(cast("+col+" as varchar)), '')";
 const numeric=col=>"try_cast(regexp_replace(trim(cast("+col+" as varchar)), '[,₹$£% ]', '', 'g') as double)";
-const dateVal=col=>"coalesce(try_cast(substr(cast("+col+" as varchar),1,10) as date), cast(try_strptime(cast("+col+" as varchar), ['%d/%m/%Y','%d-%m-%Y','%Y/%m/%d']) as date))";
+const dateEvidence=col=>{const v="trim(cast("+col+" as varchar))",pattern="^[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}$",a="try_cast(regexp_extract("+v+", '^(\\d{1,2})[/.-]',1) as integer)",b="try_cast(regexp_extract("+v+", '^\\d{1,2}[/.-](\\d{1,2})[/.-]',1) as integer)",short="regexp_matches("+v+", '"+pattern+"')";return {a,b,short};};
+const dateVal=(col,order="dmy")=>{
+ const v="trim(cast("+col+" as varchar))",iso="try_cast(substr("+v+",1,10) as date)",dmy="cast(try_strptime("+v+", ['%d/%m/%Y','%d-%m-%Y','%d.%m.%Y']) as date)",mdy="cast(try_strptime("+v+", ['%m/%d/%Y','%m-%d-%Y','%m.%d.%Y']) as date)",yearFirst="cast(try_strptime("+v+", ['%Y/%m/%d','%Y.%m.%d']) as date)";
+ const {a,b,short}=dateEvidence(col),local=order==="mixed"?"case when "+a+">12 and "+b+"<=12 then "+dmy+" when "+b+">12 and "+a+"<=12 then "+mdy+" else null end":order==="mdy"?mdy:dmy;
+ // Guard locale-like dates before the ISO cast, which may otherwise make ambiguous assumptions.
+ return "case when "+short+" then "+local+" else coalesce("+iso+","+yearFirst+") end";
+};
+async function inferDateOrder(c,table,col){
+ if(!col)return "dmy";
+ const {a,b,short}=dateEvidence(qi(col)),r=(await query(c,"SELECT count(*) FILTER(WHERE "+short+" AND "+a+">12 AND "+b+" BETWEEN 1 AND 12) dmy, count(*) FILTER(WHERE "+short+" AND "+b+">12 AND "+a+" BETWEEN 1 AND 12) mdy FROM "+table))[0];
+ return number(r.dmy)>0&&number(r.mdy)>0?"mixed":number(r.mdy)>0?"mdy":"dmy";
+}
 const openZip=path=>new Promise((resolve,reject)=>yauzl.open(path,{lazyEntries:true,autoClose:true,validateEntrySizes:true},(err,z)=>err?reject(err):resolve(z)));
 async function archive(path,label,dir,budget,handle,depth=0){
- if(depth>2)throw Error("Nested ZIP depth exceeds 2; split archive");
+ if(depth>2)throw Error("Nested archive depth exceeds 2; split archive");
+ if(ext(label)==="7z"){
+  await readSevenZip(path,dir,{supported:format=>SUPPORTED.has(format),reserve(size){if(size>MAX_ENTRY||budget.bytes+size>MAX_EXPANDED)throw Error("Expanded archive limit exceeded (700 MB total / 500 MB entry).");if(++budget.entries>MAX_TABLES*2)throw Error("Archive contains too many data entries");budget.bytes+=size;},handle:async(tmp,name,format,actual)=>{if(archiveType(format))await archive(tmp,label+" / "+name,dir,budget,handle,depth+1);else await handle(tmp,label+" / "+name,format,actual);}});
+  return;
+ }
  const z=await openZip(path);
  await new Promise((resolve,reject)=>{
   let settled=false;const done=e=>{if(settled)return;settled=true;try{z.close()}catch{};e?reject(e):resolve()};
@@ -50,7 +67,7 @@ async function archive(path,label,dir,budget,handle,depth=0){
     const stream=await new Promise((ok,bad)=>z.openReadStream(e,(err,s)=>err?bad(err):ok(s)));
     let actual=0;const limit=new Transform({transform(chunk,_enc,cb){actual+=chunk.length;if(actual>e.uncompressedSize||actual>MAX_ENTRY)cb(Error("ZIP output exceeded declared size"));else cb(null,chunk);}});
     await pipeline(stream,limit,createWriteStream(tmp,{mode:0o600,flags:"wx"}));
-    if(ext(name)==="zip")await archive(tmp,label+" / "+name,dir,budget,handle,depth+1);else await handle(tmp,label+" / "+name,ext(name),actual);
+    if(archiveType(ext(name)))await archive(tmp,label+" / "+name,dir,budget,handle,depth+1);else await handle(tmp,label+" / "+name,ext(name),actual);
     await unlink(tmp).catch(()=>{});z.readEntry();
    }catch(err){if(tmp)await unlink(tmp).catch(()=>{});done(err);}
   });z.readEntry();
@@ -93,6 +110,7 @@ export function friendlyError(e,format=""){
  if(/session expired|job expired|not found|server busy|upload batch|select at least|unsupported file|no usable datasets|no usable tables|empty sheet|table is empty|worksheet is empty|analysis table limit|spreadsheet.*limit|expanded zip limit|nested zip depth|zip entries|encrypted zip|exceeds|too many data entries|limit reached|column count/i.test(m)&&!/[\n\r]/.test(m)&&m.length<220&&!/\/tmp\//i.test(m))return m;
  if(/out of memory|memory limit|disk space|no space|temp directory/i.test(m))return "The file exceeds the server's available processing resources. Split it into smaller files and retry.";
  if(/^(csv|tsv|txt)$/.test(format)||/CSV Error|scanner|parallel reader|null_padding|CSV_RECORD|CSV_INVALID|CSV_QUOTE|invalid input.*csv/i.test(m))return "This table could not be read safely after compatibility retries. Check the delimiter, quoted fields and column counts, or export it as UTF-8 CSV. Other readable tables were kept.";
+ if(format==="7z"){if(/^The 7z archive could not be read safely|^Unsafe 7z|^7z archive contains|^7z archive exceeds|^Encrypted 7z|^7z extraction exceeded|^7z archive entry could not|^7z output exceeds|^Expanded archive limit exceeded|^Nested archive depth exceeds/i.test(m)&&m.length<240&&!/[\r\n]/.test(m))return m;return "The 7z archive could not be opened safely. Check that it is complete and unencrypted, or convert it to ZIP.";}
  if(format==="zip"||/central directory|end of central|invalid zip|unexpected end of file|invalid signature|unsupported compression/i.test(m))return "The ZIP could not be fully opened. Check that it is a complete, unencrypted ZIP archive; readable tables were kept.";
  if(format==="json"||format==="jsonl")return "This JSON table could not be read. Check its structure and try again.";
  if(format==="parquet")return "This Parquet table could not be read. Export it as CSV and retry.";
@@ -225,10 +243,11 @@ async function profile(c,d){
  const autoDimensions=dimensions.filter(h=>fieldTypes.find(f=>f.name===h)?.kind==="text");
  autoDimensions.sort((a,b)=>Number(isLabel(b))-Number(isLabel(a)));
  const dateColumn=fieldTypes.find(f=>f.kind==="date"&&/purchase.*(time|date)|order.*(purchase|created)/i.test(f.name))?.name||fieldTypes.find(f=>f.kind==="date"&&!/^(year|month|week|day)$/i.test(f.name))?.name||"";
- return {quality,metrics,dimensions,autoDimensions,dateColumn,fieldTypes};
+ const dateOrder=await inferDateOrder(c,d.view,dateColumn);
+ return {quality,metrics,dimensions,autoDimensions,dateColumn,dateOrder,fieldTypes};
 }
 async function aggregate(c,d,options={}){
- const {metrics,dimensions,autoDimensions,dateColumn,quality,fieldTypes}=d.profile;
+ const {metrics,dimensions,autoDimensions,dateColumn,dateOrder,quality,fieldTypes}=d.profile;
  const fallback=fieldTypes.find(f=>f.kind==="additive")||fieldTypes.find(f=>["nonadditive","numeric"].includes(f.kind));
  const field=options.metric==="__count"?null:fieldTypes.find(f=>f.name===options.metric)||(options.metric?null:fallback);
  const metric=field?.name||"",isNumeric=!!field&&["coordinate","nonadditive","additive","numeric"].includes(field.kind);
@@ -240,8 +259,8 @@ async function aggregate(c,d,options={}){
  const grain=["week","month","year","quarter"].includes(options.grain)?options.grain:"all";
  const trendGrain=["week","month","year"].includes(options.trendGrain)?options.trendGrain:"month";
  const where=[],filters=[];
- if(dateColumn&&grain!=="all"){const days={week:7,month:30,quarter:90,year:365}[grain];const date=dateVal(qi(dateColumn));where.push(date+">=(SELECT max("+date+") FROM "+d.view+") - INTERVAL '"+days+" days'");filters.push("Last "+days+" days of available "+dateColumn);}
- if(dateColumn){const date=dateVal(qi(dateColumn));if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.fromDate||""))){where.push(date+">=try_cast("+qs(options.fromDate)+" AS date)");filters.push("From "+options.fromDate);}if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.toDate||""))){where.push(date+"<=try_cast("+qs(options.toDate)+" AS date)");filters.push("Through "+options.toDate);}}
+ if(dateColumn&&grain!=="all"){const days={week:7,month:30,quarter:90,year:365}[grain];const date=dateVal(qi(dateColumn),dateOrder);where.push(date+">=(SELECT max("+date+") FROM "+d.view+") - INTERVAL '"+days+" days'");filters.push("Last "+days+" days of available "+dateColumn);}
+ if(dateColumn){const date=dateVal(qi(dateColumn),dateOrder);if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.fromDate||""))){where.push(date+">=try_cast("+qs(options.fromDate)+" AS date)");filters.push("From "+options.fromDate);}if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.toDate||""))){where.push(date+"<=try_cast("+qs(options.toDate)+" AS date)");filters.push("Through "+options.toDate);}}
  if(dimensions.includes(options.dimension)&&String(options.dimensionValue||"").trim()){const v=String(options.dimensionValue).trim().slice(0,200);where.push(normalized(qi(options.dimension))+"=lower("+qs(v)+")");filters.push(options.dimension+" = "+v);}
  const search=String(options.search||"").trim().slice(0,100);
  if(search){where.push("("+d.displayHeaders.map(h=>"contains(lower(coalesce(cast("+qi(h)+" as varchar),'')),lower("+qs(search)+"))").join(" OR ")+")");filters.push("Search: "+search);}
@@ -256,7 +275,7 @@ async function aggregate(c,d,options={}){
  for(const column of (dimensions.includes(options.dimension)?[options.dimension]:autoDimensions.slice(0,6))){const q=qi(column);const groupLabel="case when lower(trim("+q+"))='refferal' then 'Referral' else coalesce(cast("+q+" as varchar),'(blank)') end";const data=await query(c,"SELECT "+groupLabel+" label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+filter+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+mode+",label LIMIT "+limit);groups.push({column,labels:data.map(x=>String(x.label)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel,scopeKind:"ranked"});}
  const ranking=groups.find(g=>/seller|product|customer|category|item|name/i.test(g.column))||groups[0]||{column:"",labels:[],values:[],groupCount:0};
  let trend={labels:[],values:[],groupCount:0,aggregationLabel};
- if(dateColumn){const date=dateVal(qi(dateColumn));const f=filter?(filter+" AND "):" WHERE ";const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+f+date+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 24");data.reverse();trend={labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel};}
+ if(dateColumn){const date=dateVal(qi(dateColumn),dateOrder);const f=filter?(filter+" AND "):" WHERE ";const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+f+date+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 24");data.reverse();trend={labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel};}
  const fnum=v=>number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
  const keyInsights=[fnum(records)+" clean records "+(scope.filtered?"match the applied filters":"are in this dataset")+(scope.filtered?" out of "+fnum(d.fullRowCount)+".":".")];
  const first=groups.find(g=>g.labels.length);
@@ -269,7 +288,7 @@ async function aggregate(c,d,options={}){
  if(!records)keyInsights.push("No data falls within these filters. Clear or widen the selection to compare values.");
  const page=Math.max(0,Math.min(Math.max(0,Math.ceil(records/100)-1),Math.floor(Number(options.page)||0)));
  const preview=await query(c,"SELECT * FROM "+d.view+filter+" LIMIT 100 OFFSET "+page*100);
- return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,quality,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,keyInsights,groups,ranking,trend,preview,page};
+ return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,dateOrder,quality,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,keyInsights,groups,ranking,trend,preview,page};
 }
 const field=(d,h)=>d?.headers.find(x=>safeKey(x)===h);
 const has=(d,...hs)=>hs.every(h=>field(d,h));
@@ -385,7 +404,7 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
      }
     }catch(e){partial=true;errors.push({fileIndex:i,name,message:friendlyError(e,format)});}
    };
-   try{if(ext(f.originalname)==="zip"){onProgress?.("Extracting ZIP "+f.originalname,15+Math.floor(i/Math.max(1,files.length)*15),"extract");await archive(f.path,f.originalname,dir,budget,handle);}else if(SUPPORTED.has(ext(f.originalname)))await handle(f.path,f.originalname,ext(f.originalname),f.size);else throw Error("Unsupported file format");}
+   try{if(archiveType(ext(f.originalname))){onProgress?.("Extracting "+ext(f.originalname).toUpperCase()+" archive "+f.originalname,15+Math.floor(i/Math.max(1,files.length)*15),"extract");await archive(f.path,f.originalname,dir,budget,handle);}else if(SUPPORTED.has(ext(f.originalname)))await handle(f.path,f.originalname,ext(f.originalname),f.size);else throw Error("Unsupported file format. Choose CSV, Excel, JSON, Parquet, ZIP or 7z.");}
    catch(e){partial=true;errors.push({fileIndex:i,name:f.originalname,message:friendlyError(e,ext(f.originalname))});}
    if(!loaded&&!errors.some(e=>e.fileIndex===i))errors.push({fileIndex:i,name:f.originalname,message:"Archive has no supported tables"});
    responseFiles.push({fileIndex:i,name:f.originalname,bytes:f.size,extractedDatasets:loaded,status:loaded?(partial?"partial":"ready"):"failed"});
