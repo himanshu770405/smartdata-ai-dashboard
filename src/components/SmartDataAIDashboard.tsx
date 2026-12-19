@@ -96,14 +96,16 @@ const parseFile = (buffer:ArrayBuffer,name:string):Dataset[] => {
   wb.SheetNames.forEach(sheet=>{
     const matrix=XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[sheet],{header:1,defval:'',raw:true}) as unknown[][];
     let best=-1,score=-1;
+    const flatText=/\.(csv|tsv|txt)$/i.test(name);
     for(let i=0;i<Math.min(30,matrix.length);i++){
       const row=matrix[i]||[];
       const filled=row.filter(v=>String(v??'').trim()!=='').length;
-      if(filled<2)continue;
+      if(filled<1)continue;
+      if(flatText){best=i;break;}
       const txt=row.map(String).join(' ').toLowerCase();
       const semantic=(txt.match(/date|name|id|item|product|price|amount|total|revenue|sales|customer|order|quantity|category|country|city|session|conversion|device|channel|campaign|cost|click|view|rating|profit/g)||[]).length;
       const next=matrix.slice(i+1,i+8).filter(r=>r?.some(v=>String(v??'').trim()!=='')).length;
-      const s=filled*8+semantic*5+next*2-i*.2;
+      const s=filled*8+semantic*8+next*2-i*1.1;
       if(s>score){score=s;best=i;}
     }
     if(best<0)return;
@@ -117,6 +119,33 @@ const parseFile = (buffer:ArrayBuffer,name:string):Dataset[] => {
     if(rows.length)result.push(clean(rows,name+' / '+sheet));
   });
   return result;
+};
+const parseLocal=async(file:File):Promise<{datasets:Dataset[];errors:string[]}>=>{
+ const limit=40*1024*1024;
+ if(file.size>limit)throw new Error('Browser processing limit is 40 MB per file; use the server for larger files.');
+ const datasets:Dataset[]=[],errors:string[]=[];
+ const read=async(name:string,buffer:ArrayBuffer)=>{
+  if(/\.jsonl?$/i.test(name)){
+   const t=new TextDecoder().decode(buffer).replace(/^\uFEFF/,'');
+   const value=/\.jsonl$/i.test(name)?t.split(/\r?\n/).filter(line=>line.trim()).map(line=>JSON.parse(line)):JSON.parse(t);
+   const records=Array.isArray(value)?value:[value];
+   if(!records.every(r=>r&&typeof r==='object'&&!Array.isArray(r)))throw new Error('Expected JSON objects');
+   datasets.push(clean(records as Row[],name));
+  }else{
+   const parsed=parseFile(buffer,name);if(!parsed.length)throw new Error('No usable worksheet rows');datasets.push(...parsed);
+  }
+ };
+ const buffer=await file.arrayBuffer();
+ if(!/\.zip$/i.test(file.name)){await read(file.name,buffer);return {datasets,errors};}
+ const zip=await JSZip.loadAsync(buffer);
+ const entries=Object.values(zip.files).filter(entry=>!entry.dir&&!entry.name.startsWith('__MACOSX/')&&/\.(csv|tsv|txt|xlsx|xls|xlsm|ods|json|jsonl)$/i.test(entry.name));
+ if(!entries.length)throw new Error('ZIP contains no supported datasets');
+ if(entries.length>100)throw new Error('ZIP contains more than 100 data files; please split it.');
+ let expanded=0;
+ for(const entry of entries){const bytes=(entry as unknown as {_data?:{uncompressedSize?:number}})._data?.uncompressedSize;if(typeof bytes!=='number'||bytes>limit||expanded+bytes>100*1024*1024)throw new Error('ZIP expanded size exceeds the browser safety limit (100 MB total / 40 MB per entry).');expanded+=bytes;}
+ for(const entry of entries){try{await read(file.name+' / '+entry.name,await entry.async('arraybuffer'));}catch(e){errors.push(entry.name+': '+(e instanceof Error?e.message:'Unable to read entry'));}}
+ if(!datasets.length)throw new Error(errors.join(' | ')||'No usable datasets in archive');
+ return {datasets,errors};
 };
 const css = '.shell{min-height:100vh;display:flex;background:#090e19;color:#e8edf8;font:14px Inter,system-ui,sans-serif}.side{width:225px;flex-shrink:0;background:#0d1422;border-right:1px solid #202a3c;padding:22px 14px;display:flex;flex-direction:column}.brand{font-size:16px;font-weight:800;padding:8px 10px 30px}.brand i{font-style:normal;color:#a895ff}.navlabel{font-size:9px;letter-spacing:1.5px;color:#63708a;padding:10px}.nav{border:0;background:transparent;color:#91a0b9;text-align:left;padding:12px;border-radius:9px;margin:2px 0;cursor:pointer}.nav.active,.nav:hover{background:#272044;color:#d8ceff}.sidefoot{margin-top:auto;background:#191b35;border:1px solid #39335e;border-radius:12px;padding:13px;color:#aeb7d0;font-size:10px;line-height:1.6}.main{min-width:0;flex:1}.mobile-nav{display:none}@media(max-width:620px){.mobile-nav{display:flex;overflow-x:auto;gap:6px;padding:8px 12px;border-bottom:1px solid #202a3c;background:#0d1422}.mobile-nav button{white-space:nowrap}}.top{height:65px;background:#0d1422;border-bottom:1px solid #202a3c;display:flex;align-items:center;justify-content:space-between;padding:0 26px}.muted{color:#8390a9;font-size:11px}.search,.select,.btn{border:1px solid #303b53;background:#171f31;color:#e4e9f7;border-radius:9px;padding:10px 12px;font-size:11px}.search{width:min(250px,35vw)}.content{max-width:1500px;margin:auto;padding:26px}.head{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;margin-bottom:18px}.eyebrow{color:#a895ff;font-size:10px;letter-spacing:1.5px;font-weight:800}.head h1{font-size:25px;margin:7px 0 4px}.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.btn{cursor:pointer;font-weight:700}.primary{background:linear-gradient(110deg,#7564ff,#b75bc9);border:0;color:white}.notice{padding:12px 14px;border:1px solid #38345e;background:#171a34;color:#c5bbff;border-radius:10px;font-size:11px;margin-bottom:15px;line-height:1.5}.chips{display:flex;gap:8px;overflow:auto;margin-bottom:15px}.chip{white-space:nowrap;border:1px solid #303b53;background:#131c2d;color:#aab6cc;border-radius:8px;padding:9px 12px;font-size:10px;cursor:pointer}.chip.sel{border-color:#8c78ff;background:#272044;color:#e1d9ff}.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:11px;margin-bottom:13px}.card,.panel{background:linear-gradient(145deg,#151e2e,#111827);border:1px solid #273249;border-radius:13px;padding:15px;min-width:0}.kl{font-size:10px;color:#8e9bb4}.kv{font-size:23px;font-weight:800;margin:11px 0 5px}.ks{font-size:10px;color:#65d6ad}.twocol{display:grid;grid-template-columns:1.4fr 1fr;gap:12px;margin-bottom:13px}.paneltitle{display:flex;justify-content:space-between;gap:10px;align-items:flex-start;margin-bottom:14px}.paneltitle b{font-size:13px}.paneltitle small{display:block;color:#8390a9;font-size:10px;margin-top:5px}.pill{font-size:9px;color:#c0b4ff;border:1px solid #48406f;border-radius:20px;padding:5px 8px}.bars{height:185px;display:flex;align-items:stretch;gap:8px;justify-content:space-around}.barcol{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:5px}.barcol em{font-style:normal;font-size:9px;color:#aab4c8}.bartrack{height:135px;width:100%;background:#1b2638;border-radius:5px 5px 0 0;display:flex;align-items:flex-end;overflow:hidden}.bartrack i{width:100%;display:block;border-radius:5px 5px 0 0}.barcol small{font-size:9px;color:#8794ad;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}.donutrow{display:flex;gap:18px;align-items:center;flex-wrap:wrap;justify-content:center}.donut{width:150px;height:150px;border-radius:50%;display:grid;place-items:center}.donut div{width:88px;height:88px;border-radius:50%;background:#141c2b;display:grid;place-content:center;text-align:center}.donut strong{font-size:17px}.donut small{font-size:9px;color:#8290a9}.legend{flex:1;min-width:150px}.legend div{display:grid;grid-template-columns:8px 1fr auto;gap:8px;align-items:center;font-size:10px;color:#aab5c9;margin:9px 0}.legend i{width:8px;height:8px;border-radius:50%}.table{padding:0;overflow:hidden;margin-top:13px}.tablehead{display:flex;justify-content:space-between;align-items:center;padding:15px;border-bottom:1px solid #273249}.tablewrap{overflow:auto;max-height:520px}.table table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:11px}.table th{position:sticky;top:0;background:#172235;color:#8290a9;text-align:left;font-size:9px;padding:12px}.table td{padding:11px 12px;border-top:1px solid #202b3f;color:#bdc7da}.table tr:hover td{background:#ffffff08}.foot{padding:11px 14px;border-top:1px solid #273249;color:#77849d;font-size:10px}.empty{text-align:center;padding:55px 20px;border:1px dashed #39435c;border-radius:15px;background:#111a29}.empty h2{font-size:18px}.empty p{max-width:540px;margin:10px auto 18px;color:#8996ad;font-size:12px;line-height:1.7}.rel{display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:center;padding:13px;border:1px solid #29354c;border-radius:10px;margin:9px 0;background:#131c2c}.rel small{display:block;color:#8491a9;font-size:10px;margin-top:4px}.match{color:#65d6ad;font-size:10px;text-align:center}.quality{display:grid;grid-template-columns:1fr 60px;gap:10px;padding:10px 0;border-bottom:1px solid #253047;font-size:11px}.quality b{text-align:right}.qbar{grid-column:1/-1;height:6px;background:#27344a;border-radius:9px;overflow:hidden}.qbar i{display:block;height:100%;background:linear-gradient(90deg,#7966ff,#b75bc9)}@media(max-width:900px){.side{width:180px}.kpis{grid-template-columns:repeat(2,1fr)}.twocol{grid-template-columns:1fr}}@media(max-width:620px){.side{display:none}.top{padding:0 12px;height:58px}.content{padding:17px 12px}.head{align-items:flex-start;flex-direction:column}.head h1{font-size:22px}.actions{width:100%}.search{width:140px}.card,.panel{padding:12px}.kv{font-size:19px}.rel{grid-template-columns:1fr}.match{text-align:left}}';
 function Chart({title,labels,values,donut=false}:{title:string;labels:string[];values:number[];donut?:boolean}){
@@ -150,30 +179,37 @@ export function SmartDataAIDashboard(){
  const fileKey=(f:File)=>JSON.stringify([f.name,f.size,f.lastModified]);
  const selectFiles=(e:React.ChangeEvent<HTMLInputElement>)=>{const incoming=Array.from(e.target.files||[]);e.target.value='';if(busy||!incoming.length)return;setSelectedFiles(prev=>{const files=new Map(prev.map(f=>[fileKey(f),f]));for(const file of incoming)files.set(fileKey(file),file);return [...files.values()];});};
  const upload=async(selected:File[])=>{
-  if(!selected.length||busy)return;
-  if(selected.length>20){setNotice('Server accepts up to 20 files per batch. Process in smaller groups.');return;}
-  setBusy(true);
-  setNotice('Uploading '+selected.length+' file(s) to secure processing server…');
+  if(!selected.length||busy)return;setBusy(true);
+  const parsed:Dataset[]=[],errors:string[]=[],completed=new Set<string>();let serverUsed=false,localUsed=false,serverUnavailable=false;
   try{
-   const form=new FormData();
-   selected.forEach(file=>form.append('files',file,file.name));
-   const response=await fetch('https://smartdata-ai-backend.onrender.com/api/upload',{method:'POST',body:form});
-   const payload=await response.json();
-   if(!response.ok)throw new Error(payload.error||'Backend upload failed ('+response.status+')');
-   const parsed:Dataset[]=[];
-   const errors:string[]=[];
-   for(const item of (payload.datasets||[])){
-    try{
-     if(!Array.isArray(item.rows)||!item.rows.length)throw new Error('No usable rows returned');
-     parsed.push(clean(item.rows as Row[],item.sheetName?item.name+' / '+item.sheetName:item.name));
-    }catch(err){errors.push(item.name+': '+(err instanceof Error?err.message:'read error'));}
+   const batches:File[][]=[];let batch:File[]=[],bytes=0;
+   for(const file of selected){if(batch.length&&(batch.length>=20||bytes+file.size>100*1024*1024)){batches.push(batch);batch=[];bytes=0;}batch.push(file);bytes+=file.size;}
+   if(batch.length)batches.push(batch);
+   for(const group of batches){
+    setNotice('Processing '+completed.size+' / '+selected.length+' files…');
+    let serverOk=false;
+    if(!serverUnavailable){
+     const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),35000);
+     try{
+      const form=new FormData();group.forEach(file=>form.append('files',file,file.name));
+      const response=await fetch('https://smartdata-ai-backend.onrender.com/api/upload',{method:'POST',body:form,signal:controller.signal});
+      if(!response.ok){const message=await response.text();throw new Error('Server HTTP '+response.status+': '+message.slice(0,160));}
+      const payload=await response.json();const batchResults:Dataset[]=[];
+      for(const item of payload.datasets||[]){try{if(!Array.isArray(item.rows)||!item.rows.length)throw new Error('No usable rows returned');batchResults.push(clean(item.rows as Row[],item.sheetName?item.name+' / '+item.sheetName:item.name));}catch(err){errors.push(item.name+': '+(err instanceof Error?err.message:'read error'));}}
+      if(!batchResults.length)throw new Error('Server returned no usable tables');
+      parsed.push(...batchResults);group.forEach(f=>completed.add(fileKey(f)));serverUsed=true;serverOk=true;
+     }catch(err){serverUnavailable=true;setNotice('Server unavailable or unable to read batch. Trying safe browser processing…');}
+     finally{clearTimeout(timeout);}
+    }
+    if(!serverOk){
+     for(const f of group){try{setNotice('Reading '+f.name+' in browser…');const result=await parseLocal(f);parsed.push(...result.datasets);errors.push(...result.errors);completed.add(fileKey(f));localUsed=true;}catch(err){errors.push(f.name+': '+(err instanceof Error?err.message:'Cannot read file'));}}
+    }
    }
-   if(!parsed.length)throw new Error('Server extracted the files but no usable datasets were returned. '+errors.slice(0,3).join(' | '));
-   setDatasets(prev=>[...prev,...parsed]);
-   setActiveId(parsed[0].id);setMetric('');setQuery('');setSelectedFiles(prev=>prev.filter(f=>!selected.some(s=>fileKey(f)===fileKey(s))));
+   if(parsed.length){setDatasets(prev=>[...prev,...parsed]);setActiveId(parsed[0].id);setMetric('');setQuery('');}
+   setSelectedFiles(prev=>prev.filter(f=>!completed.has(fileKey(f))));
    const all=parsed.reduce((s,d)=>s+d.rows.length,0),dup=parsed.reduce((s,d)=>s+d.duplicates,0),miss=parsed.reduce((s,d)=>s+d.missing,0);
-   setNotice('Server job '+payload.jobId+' · '+selected.length+' uploads · '+parsed.length+' tables/sheets loaded · '+fmt(all)+' clean rows · '+fmt(dup)+' exact duplicates removed · '+fmt(miss)+' missing cells flagged · '+errors.length+' skipped. Related datasets are being matched automatically.');
-  }catch(err){setNotice(err instanceof Error?err.message:'Files could not be processed by the server.');}
+   setNotice((serverUsed&&localUsed?'Server + browser':serverUsed?'Server':localUsed?'Browser fallback (not uploaded to server)':'No files processed')+' · '+completed.size+'/'+selected.length+' files · '+parsed.length+' tables · '+fmt(all)+' clean rows · '+fmt(dup)+' duplicates removed · '+fmt(miss)+' missing cells · '+errors.length+' errors'+(errors.length?' · '+errors.slice(0,5).join(' | '):' · Matching complete.'));
+  }catch(err){setNotice(err instanceof Error?err.message:'Files could not be processed.');}
   finally{setBusy(false);}
  };
  const exportCsv=()=>{if(!active)return;const csv=[displayHeaders.map(h=>'"'+h.replace(/"/g,'""')+'"').join(','),...visible.map(r=>displayHeaders.map(h=>'"'+String(displayValue(r,h)??'').replace(/"/g,'""')+'"').join(','))].join('\r\n');const url=URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='smartdata-cleaned.csv';a.click();URL.revokeObjectURL(url);};
@@ -199,5 +235,5 @@ export function SmartDataAIDashboard(){
  }
  <div className="panel table"><div className="tablehead"><div><b>Data explorer</b><div className="muted">{active?.name} · cleaned records</div></div><button className="btn" onClick={exportCsv}>↓ Download CSV</button></div><div className="tablewrap"><table><thead><tr>{displayHeaders.map(h=><th key={h}>{h.replace(/_name$/i,' name')}</th>)}</tr></thead><tbody>{visible.slice(0,100).map((r,i)=><tr key={i}>{displayHeaders.map(h=>{const v=displayValue(r,h);return <td key={h}>{typeof v==='number'?fmt(v):String(v??'—')}</td>;})}</tr>)}</tbody></table>{!visible.length&&<p className="muted" style={{padding:20}}>No matching records.</p>}</div><div className="foot">Showing {Math.min(visible.length,100)} of {fmt(visible.length)} rows · {headers.length} columns · {fmt(rows.length)} cleaned rows</div></div>
  </>}
- <footer className="muted" style={{textAlign:'center',padding:18}}>SMARTDATA AI · Matching engine v2</footer></div></section></main>;
+ <footer className="muted" style={{textAlign:'center',padding:18}}>SMARTDATA AI · Matching engine v2.1</footer></div></section></main>;
 }
