@@ -11,7 +11,7 @@ import { readFile, unlink, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createReadStream } from "node:fs";
-import { runLargeAnalysis, queryLargeAnalytics } from "./large-engine.js";
+import { runLargeAnalysis, queryLargeAnalytics, friendlyError } from "./large-engine.js";
 const app=express();
 const PORT=Number(process.env.PORT||10000);
 const SUPABASE_URL=(process.env.SUPABASE_URL||"").replace(/\/$/,"");
@@ -27,7 +27,7 @@ const SUPPORTED=new Set(["csv","tsv","txt","xlsx","xls","xlsm","ods","json","jso
 const configured=()=>Boolean(SUPABASE_URL&&BRIDGE_TOKEN);
 const safeName=(s="dataset")=>s.replace(/[^a-zA-Z0-9._-]/g,"_").slice(0,150)||"dataset";
 const extOf=(s="")=>s.toLowerCase().split(".").pop()||"";
-const errMsg=e=>e instanceof Error?e.message:"Processing error";
+const errMsg=e=>friendlyError(e);
 app.set("trust proxy",1);
 app.use(helmet({crossOriginResourcePolicy:{policy:"cross-origin"}}));
 app.use(cors({origin(origin,cb){return !origin||origin===FRONTEND_ORIGIN?cb(null,true):cb(new Error("Origin not allowed"));},methods:["GET","POST","OPTIONS"],allowedHeaders:["Content-Type","Authorization","apikey","X-SmartData-Job-Token"]}));
@@ -229,11 +229,11 @@ async function startLargeJob(files,res){
  }catch(e){job.status="failed";job.result={ok:false,error:errMsg(e),warnings,errors:[{name:"Server processing",message:errMsg(e)}]};if(cloudId)await dbWrite("processing_jobs",{status:"failed",error_message:errMsg(e).slice(0,1000)},cloudId).catch(()=>{});}
  finally{job.updated=Date.now();await Promise.all(files.map(f=>unlink(f.path).catch(()=>{})));if(!job.session&&job.dir)await rm(job.dir,{recursive:true,force:true}).catch(()=>{});activeJobs=Math.max(0,activeJobs-1);}
 }
-app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.4.0",supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
+app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.5.0",supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
 app.get("/api/status",async(_req,res)=>{
  let cloud={ok:false,database:false,privateStorage:false};
  if(configured()){try{cloud=await bridge({action:"ping"});}catch{}}
- res.json({ok:true,version:"2.4.0",supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
+ res.json({ok:true,version:"2.5.0",supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
 });
 app.post("/api/upload",(req,res,next)=>{
  const size=Number(req.headers["content-length"]||0);
@@ -244,7 +244,7 @@ app.post("/api/upload",(req,res,next)=>{
  upload.array("files",MAX_FILES)(req,res,e=>{if(e){release();return next(e);}next();});
 },async(req,res)=>{
  const files=req.files||[];
- if(files.length&&files.reduce((n,f)=>n+f.size,0)<=MAX_UPLOAD_BYTES&&files.every(f=>SUPPORTED.has(extOf(f.originalname))||["zip","parquet"].includes(extOf(f.originalname))))return startLargeJob(files,res);
+ if(files.length&&files.reduce((n,f)=>n+f.size,0)<=MAX_UPLOAD_BYTES)return startLargeJob(files,res);
  const failures=[],warnings=[],responseFiles=[],tables=[],metadata=[];
  let cloudJobId=null,jobId=randomUUID(),cloudOk=configured();
  try{
@@ -311,5 +311,6 @@ app.post("/api/match",(req,res)=>{
  }catch(e){res.status(422).json({error:errMsg(e)});}
 });
 app.use((e,_req,res,_next)=>res.status(e instanceof multer.MulterError?413:400).json({error:errMsg(e)}));
-app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.4 listening"));
+app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.5 listening"));
+
 
