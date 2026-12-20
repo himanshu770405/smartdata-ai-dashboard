@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import fs from 'node:fs';
 import { makeHtml } from '../src/components/reportExport.ts';
+import { RELEASE_VERSION } from '../src/version.ts';
 
 // Exercise the exact inline script emitted to offline HTML without any network or browser dependencies.
 class Element {
@@ -70,7 +72,7 @@ test('clean titles, technical inventory, conditional tabs and SVG axes survive b
 test('CSP, JSON escaping, release, original data and constant/single-point charts remain intact',()=>{
  const data=fixture([row('</script><img src=x onerror=alert(1)>','9/5/2012')]);data.tables[0].analytics.trend={labels:['2012-09-05'],values:[1.5]};
  const before=JSON.stringify(data),r=render(data);
- assert.equal(JSON.stringify(data),before);assert.match(r.html,/connect-src 'none'/);assert.match(r.html,/default-src 'none'/);assert.match(r.html,/data-release="1\.0\.3"/);
+ assert.equal(JSON.stringify(data),before);assert.match(r.html,/connect-src 'none'/);assert.match(r.html,/default-src 'none'/);assert.ok(r.html.includes('data-release="'+RELEASE_VERSION+'"'));
  assert.equal((r.html.match(/<script\b/g)||[]).length,2);assert.doesNotMatch(r.html,/<img src=x/);
  assert.equal(r.dataRows()[0][0],'</script><img src=x onerror=alert(1)>');assert.ok(r.main.querySelectorAll('svg')[0].querySelectorAll('text').some(e=>e.textContent==='1.5'));
 });
@@ -114,6 +116,37 @@ test('missing or malformed report fields degrade gracefully, and no tab is blank
   for(const b of nav){b.onclick();assert.ok(r.main.querySelectorAll('h2').length);assert.doesNotMatch(r.main.textContent,/Some saved fields could not be displayed/)}
  }
  const r=render(null);assert.match(r.main.textContent,/Report data is missing or incomplete/);
+});
+
+test('recovered Olist export renders each of the 14 tabs and preserved totals',()=>{
+ const file=new URL('../../smartdata-interactive-report (1) - v1.0.3.html',import.meta.url);
+ if(!fs.existsSync(file))return;
+ const html=fs.readFileSync(file,'utf8');
+ const r=render(html),tabs=r.main.querySelectorAll('nav')[0].querySelectorAll('button');
+ assert.equal(tabs.length,14);
+ assert.match(r.main.textContent,/1,35,91,643\.70/);
+ for(const b of tabs){
+  b.onclick();
+  assert.doesNotMatch(r.main.textContent,/Some saved fields could not be displayed/,b.textContent);
+  assert.ok(r.main.querySelectorAll('h2').length,b.textContent);
+  if(b.textContent.includes('Geolocation')){
+   assert.match(r.main.textContent,/99,645/);
+   assert.doesNotMatch(r.main.textContent,/79,927|19,718/);
+  }
+  if(b.textContent.includes('Order Items')){
+   assert.match(r.main.textContent,/21,98,275\.64/);
+   assert.doesNotMatch(r.main.textContent,/2198275\.640000228/);
+  }
+  if(b.textContent.endsWith('Analysis'))assert.ok(r.dataRows().length>0);
+ }
+ const embedded=JSON.parse(/<script id="report-data"[^>]*>([\s\S]*?)<\/script>/.exec(html)[1]);
+ assert.equal(embedded.tables.length,9);
+ assert.equal(embedded.tables.reduce((s,t)=>s+t.rows.length,0),180);
+ assert.equal(embedded.tables.reduce((s,t)=>s+t.total,0),1289091);
+ const printed=render(embedded,'static');
+ assert.doesNotMatch(printed.main.textContent,/Some saved fields could not be displayed/);
+ assert.equal(printed.main.querySelectorAll('h2').length,14);
+ assert.equal(html,makeHtml(embedded,'interactive').replace('SmartData AI '+RELEASE_VERSION+' report','SmartData AI 1.0.3 report').replace('data-release="'+RELEASE_VERSION+'"','data-release="1.0.3"'));
 });
 
 test('chart item and value-table selection stays within the chart and leaves all groups visible',()=>{
