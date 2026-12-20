@@ -38,3 +38,24 @@ Owner-review testing branch based on v1.0.7 launch pricing branch. Do not merge 
 - Direct Download PDF and Preview PDF run in a dedicated lazy-loaded browser worker, never upload user rows, display progress, stop superseded work, and preserve the previous browser print/HTML and CSV paths as explicitly labeled fallbacks. Fonts bundled from Noto Sans for Latin extensions, rupee, Devanagari, Cyrillic, Greek and Vietnamese; unsupported characters (e.g. CJK) report an actionable fallback instead of silently losing text. The exported file uses the chosen filtered/sorted range exactly and keeps prior 2,000-row / 24,000-cell guards.
 - 46 automated tests and production build pass. Real synthetic 1,000×11 inventory vector PDF: 41 pages, first page 17 rows, second page 25 rows, all 1,000 unique ordered IDs; every one of 6,000 numeric values verified at the correct ID baseline, repeated footer page counts and ranges verified, all extracted word bounds within margins. First, continuation and last pages rendered and visually inspected, and a Unicode rupee/Devanagari PDF generated/extracted. The original customer workbook was not supplied and live browser upload/download integration remains to be checked after approved deployment.
 - Reproduce physical audit: SMARTDATA_PDF_TEST_OUTPUT=/tmp/smartdata-pdf node --experimental-strip-types --test test/professional-pdf.test.mjs ; python test/verify-professional-pdf.py /tmp/smartdata-pdf/SmartData-v1.0.12-test-inventory-1000-rows.pdf (PyMuPDF optional for this audit only). No backend, auth, pricing, credit or database changes; no new infrastructure.
+
+## v1.0.13 — Full export default and background CSV/TSV PDF engine
+- Standard PDF mode defaults to Full Data Export. Summary + first 100 rows is an explicit sample only; the validated range, filters, confirmations, and existing browser limits remain intact.
+- Server-assisted converter is separate, opt-in via `BULK_PDF_ENABLED=true` on the backend **only after the owner approves capacity testing**. It reads one UTF-8 comma CSV or tab TSV, validates/counts in one streaming pass, and renders all rows into a single vector PDF in a second streaming pass. It does not require SQL, Supabase storage, or a new paid infrastructure service. No filter, join, workbook styling, or ZIP/XLSX support is claimed on this bulk path; export the desired Excel sheet as CSV first.
+- Bounds: 1,000,000 records including interior/trailing empty records, 32 input columns, 16 million input cells, 100 MiB input, 512 MiB output, 100,000 pages, 45-minute worker timeout, 256 MiB V8 heap cap, one active job per backend process. Each record has bounds; unsupported font characters or malformed CSVs fail clearly, not silently cropped. ASCII standard fonts and disabled unbounded font-layout caching prevent growth from unique IDs.
+- Private, temporary job: random token, no public artifact URL, one-job capacity guard, short polling, cancellation, form POST download avoids holding the completed file in browser memory, 30-minute TTL after completion or failure. Browser session storage retains only job metadata/token for reload recovery, not source rows. Server restart can interrupt jobs; job buffers are ephemeral. No production credit/billing configuration changed. Regular browser export is unaffected.
+- Local tests: standard browser mode range 1,000 vs explicit sample 100; all 14 existing PDF table regressions; local bulk API token validation/download/release; 1,000 rows x 11 columns; one-million-row x 1-column synthetic CSV generated 21,277 pages, 38,626,889 bytes in 71.33 s with a 256 MiB V8 heap cap and measured 228 MiB RSS at completion. This is not a production Render load test or an arbitrary 1-million-row multi-column guarantee.
+- Production activation still requires verifying Render disk, memory, concurrent analytics usage, request limits, security/abuse policy and wide-file runtime on the intended plan. Do not enable public bulk processing or payments by default. No paid service was provisioned.
+
+Reproduce:
+```sh
+node --experimental-strip-types test/pdf-default-full.test.mjs
+node --experimental-strip-types test/pdf-table-export.test.mjs
+cd backend
+node test/bulk-pdf.test.mjs
+node test/bulk-pdf-router.test.mjs
+BULK_STRESS=1 node --max-old-space-size=256 test/bulk-pdf.test.mjs
+BULK_WIDE_STRESS=1 node --max-old-space-size=256 test/bulk-pdf.test.mjs
+```
+
+Independent text extraction with PyMuPDF verified every sequential ID, without omissions or duplicated IDs, in the 1,000,000-row PDF across all 21,277 pages. A separate 100,000-row × 11-column synthetic inventory generated 3,226 pages, 16,699,079 bytes in 44.354 s (227 MiB RSS at completion); independent extraction verified every ID in that PDF as well. For reproducible extraction, run the stress tests with `KEEP_BULK_TEST=1` and then `python backend/test/verify-bulk-pdf.py <printed PDF path> 1000000 ID` (or `100000 PRD` for the wide run).

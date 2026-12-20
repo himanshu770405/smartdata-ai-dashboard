@@ -1,4 +1,5 @@
 import express from "express";
+import {bulkPdfRouter} from "./bulk-pdf-router.js";
 import {billingRouter} from "./billing/router.js";
 import cors from "cors";
 import helmet from "helmet";
@@ -40,6 +41,7 @@ app.use(express.json({limit:"25mb"}));
 app.use(rateLimit({windowMs:60000,limit:30,skip:req=>req.path.startsWith("/api/jobs/"),standardHeaders:"draft-7",legacyHeaders:false}));
 // Test credit ledger is fail-closed and rejects production project credentials.
 app.use("/api/billing",billingRouter());
+app.use("/api/bulk-pdf",bulkPdfRouter());
 const upload=multer({storage:multer.diskStorage({destination:tmpdir(),filename(_req,_file,cb){cb(null,"smartdata-upload-"+randomUUID());}}),limits:{fileSize:MAX_UPLOAD_BYTES,files:MAX_FILES,fields:2,fieldSize:1024}});
 let activeJobs=0;
 async function bridge(body){

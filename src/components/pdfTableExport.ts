@@ -36,7 +36,7 @@ export function pdfRange(matches:number, columns:number, mode:ExportMode, start:
  if(!matches)error='No matching data rows to print.';
  else if(!columns)error='Select at least one column.';
  else if(!Number.isSafeInteger(first)||!Number.isSafeInteger(last)||first<1||last<first||last>matches)error='Choose a valid matching row range.';
- else if(count>PDF_ROW_LIMIT||count*columns>PDF_CELL_LIMIT)error='This range exceeds the browser PDF limit of 2,000 rows or 24,000 cells. Select a smaller range or download the complete filtered CSV.';
+ else if(count>PDF_ROW_LIMIT||count*columns>PDF_CELL_LIMIT)error='This range exceeds the browser PDF limit of 2,000 rows or 24,000 cells. Use the server-assisted full CSV / TSV converter, select a smaller range, or download the complete filtered CSV.';
  return {first,last,count:Math.max(0,count),valid:!error,error};
 }
 export function pdfScope(first:number,last:number,matches:number,source:number,columns:number){

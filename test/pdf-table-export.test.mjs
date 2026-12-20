@@ -45,7 +45,7 @@ test('CSV and actual Excel worker trailing range produce the same corrected coun
   const t=preparePdfTable(output.tables[0]);assert.equal(t.rows.length,21);assert.equal(t.headers.length,7);
  }finally{delete globalThis.self;}
 });
-test('default compact report uses at most 100 sorted matching rows; full export explicit and safe',()=>{
+test('explicit summary report uses at most 100 sorted matching rows; full export is default and safe',()=>{
  const matches=1350,columns=7;
  assert.equal(pdfRange(matches,columns,'summary','900','1200').count,100);
  assert.equal(pdfRange(matches,columns,'full','1','').count,1350);
@@ -112,7 +112,7 @@ test('executive summary precedes raw data, counts full filtered scope; untrusted
  assert.match(html,/&lt;img src=x onerror=alert\(1\)&gt;/);assert.ok(!html.includes('<script>'));assert.ok(!html.includes('<img '));assert.match(html,/default-src 'none'/);
  const rawOnly=printHtml('Churn','file',headers,rows,'All data','portrait');assert.ok(!rawOnly.includes('Executive summary / Data quality'));assert.equal((rawOnly.match(/<tr>/g)||[]).length,151);
  const ui=readFileSync(new URL('../src/components/ClientTools.tsx',import.meta.url),'utf8');
- assert.match(ui,/useState<ExportMode>\('summary'\)/);assert.match(ui,/Summary \+ Top 100 Rows/);assert.match(ui,/Full Data Export/);assert.match(ui,/large&&<label/);
+ assert.match(ui,/useState<ExportMode>\('full'\)/);assert.match(ui,/Summary \+ first 100 rows/);assert.match(ui,/Full Data Export/);assert.match(ui,/large&&<label/);
 });
 
 test('11-column inventory export stays in one landscape band and aligns every header with its cells',()=>{
