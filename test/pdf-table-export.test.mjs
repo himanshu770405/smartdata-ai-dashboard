@@ -80,8 +80,8 @@ test('ID, date and currencies are directionally isolated without changing source
  assert.deepEqual(parsePdfNumber('11.88 $'),{unit:'$',value:11.88});
  assert.equal(parsePdfNumber('PRD-1029'),null);assert.equal(parsePdfNumber('(-12)'),null);assert.equal(parsePdfNumber('+$-12'),null);
  const html=printHtml('Inventory','fixture',['Product ID','Unit Cost'],[['PRD-1029','$11.88']],'Rows 1–1','portrait');
- assert.match(html,/class="fixed id" dir="ltr">PRD-1029<\/td>/);
- assert.match(html,/class="fixed number" dir="ltr">\$11\.88<\/td>/);
+ assert.match(html,/class="fixed id" dir="ltr"><bdi dir="ltr" class="cell-token">PRD-1029<\/bdi><\/td>/);
+ assert.match(html,/class="fixed number" dir="ltr"><bdi dir="ltr" class="cell-token">\$11\.88<\/bdi><\/td>/);
  assert.match(html,/white-space:nowrap;direction:ltr;unicode-bidi:isolate/);
 });
 test('wide PDF layout uses landscape, explicit fixed widths and complete column groups',()=>{
@@ -107,8 +107,8 @@ test('executive summary precedes raw data, counts full filtered scope; untrusted
  const q=pdfQuality(headers,rows),html=printHtml('Churn <script>','file',headers,rows.slice(0,100),pdfScope(1,100,150,150,5),'portrait',{summary:q,sourceRows:150});
  assert.ok(html.indexOf('Executive summary / Data quality')<html.indexOf('<table class="data-table">'));
  assert.match(html,/150 matching rows, out of 150 source rows; 100 raw rows printed/);
- assert.match(html,/150 · 100\.00%/);assert.match(html,/Male vs Men/);assert.match(html,/\$11\.88/);
- assert.equal((html.match(/<tbody>/g)||[]).length,1);assert.equal((html.match(/<tr>/g)||[]).length,101);
+ assert.match(html,/150 \(100\.00%\)/);assert.match(html,/Male vs Men/);assert.match(html,/\$11\.88/);
+ assert.equal((html.match(/<tbody class="print-row/g)||[]).length,100);assert.equal((html.match(/<tr>/g)||[]).length,101);
  assert.match(html,/&lt;img src=x onerror=alert\(1\)&gt;/);assert.ok(!html.includes('<script>'));assert.ok(!html.includes('<img '));assert.match(html,/default-src 'none'/);
  const rawOnly=printHtml('Churn','file',headers,rows,'All data','portrait');assert.ok(!rawOnly.includes('Executive summary / Data quality'));assert.equal((rawOnly.match(/<tr>/g)||[]).length,151);
  const ui=readFileSync(new URL('../src/components/ClientTools.tsx',import.meta.url),'utf8');
@@ -137,8 +137,8 @@ test('11-column inventory export stays in one landscape band and aligns every he
  assert.ok(html.includes('<th scope="col" class="status">Stock Status</th>'));
  assert.ok(html.includes('<td class="status">In Stock</td>'));
  assert.ok(html.includes('<td>Northwest Wholesale</td>'));
- assert.ok(html.includes('<td class="fixed number" dir="ltr">$11.88</td>'));
- assert.ok(html.includes('<td class="fixed id" dir="ltr">PRD-1029</td>'));
+ assert.ok(html.includes('<td class="fixed number" dir="ltr"><bdi dir="ltr" class="cell-token">$11.88</bdi></td>'));
+ assert.ok(html.includes('<td class="fixed id" dir="ltr"><bdi dir="ltr" class="cell-token">PRD-1029</bdi></td>'));
  assert.match(html,/white-space:nowrap;direction:ltr;unicode-bidi:isolate/);
  assert.match(html,/thead\{display:table-header-group\}/);
  assert.match(html,/tr\{break-inside:avoid;page-break-inside:avoid\}/);
@@ -151,7 +151,7 @@ test('semantic numeric columns align blank cells; inferred measures and names us
  const html=printHtml('Inventory','fixture',headers,rows,'Rows 1–3','landscape');
  assert.ok(html.includes('<th scope="col" class="number">Score</th>'));
  assert.ok(html.includes('<td class="fixed number" dir="ltr"><span class="missing-marker"'));
- assert.ok(html.includes('<td class="fixed number" dir="ltr">N/A</td>'));
+ assert.ok(html.includes('<td class="fixed number" dir="ltr"><bdi dir="ltr" class="cell-token">N/A</bdi></td>'));
  assert.ok(html.includes('<td>0007</td>'));assert.ok(html.includes('<td class="status"><span class="missing-marker"'));
  const ui=readFileSync(new URL('../src/components/ClientTools.tsx',import.meta.url),'utf8');
  assert.match(ui,/useState<Orientation>\('landscape'\)/);
@@ -184,18 +184,18 @@ test('1,000-row inventory scope, missing counts, currency placement and category
  assert.equal((html.match(/<tr>/g)||[]).length,1001);
  assert.equal((html.match(/class="missing-marker"/g)||[]).length,2);
  assert.match(html,/2 missing cell\(s\) in the printed rows/);
- const printedRows=html.match(/<tbody>([\s\S]*?)<\/tbody>/)[1];
+ const printedRows=[...html.matchAll(/<tbody[^>]*>([\s\S]*?)<\/tbody>/g)].map(m=>m[1]).join('');
  assert.ok(!/<td[^>]*>\s*<\/td>/.test(printedRows));
- assert.match(printedRows,/PRD-1008<\/td><td>Inventory item 8<\/td><td class="category-text">Home &amp; Garden Tools<\/td>/);
- assert.match(printedRows,/PRD-1011<\/td><td>Inventory item 11<\/td><td class="category-text"><span class="missing-marker"/);
+ assert.match(printedRows,/PRD-1008<\/bdi><\/td><td>Inventory item 8<\/td><td class="category-text">Home &amp; Garden Tools<\/td>/);
+ assert.match(printedRows,/PRD-1011<\/bdi><\/td><td>Inventory item 11<\/td><td class="category-text"><span class="missing-marker"/);
  const row1052=printedRows.split('</tr>').find(s=>s.includes('PRD-1052'));
  assert.match(row1052,/class="fixed number" dir="ltr"><span class="missing-marker"/);
  assert.ok(!printedRows.includes('12.71 $'));assert.ok(!printedRows.includes('10.27 $'));
- assert.ok(printedRows.includes('>$12.71</td>'));assert.ok(printedRows.includes('>$10.27</td>'));assert.ok(printedRows.includes('>0</td>'));
+ assert.ok(printedRows.includes('>$12.71</bdi></td>'));assert.ok(printedRows.includes('>$10.27</bdi></td>'));assert.ok(printedRows.includes('>0</bdi></td>'));
  assert.match(html,/body\{font:10pt Arial,system-ui,sans-serif;color:#111827/);
  assert.match(html,/color:#111827;background:#fff/);
  assert.match(html,/border:0.65pt solid #9ca3af/);
- assert.match(html,/tbody tr:nth-child\(even\)\{background:#f5f6f8\}/);
+ assert.match(html,/\.data-table tbody\.print-row\.even tr\{background:#f5f6f8\}/);
  assert.match(html,/\.data-table td.category-text\{white-space:normal;overflow-wrap:anywhere;word-break:normal;hyphens:none;line-height:1.4;text-align:left;vertical-align:middle\}/);
  assert.match(html,/thead\{display:table-header-group\}/);
  assert.match(html,/tr\{break-inside:avoid;page-break-inside:avoid\}/);
@@ -208,4 +208,49 @@ test('missing marker count reflects the printed slice rather than changing execu
  assert.equal(q.missingCells,2);assert.match(html,/3 matching rows, out of 3 source rows; 1 raw rows printed/);
  assert.match(html,/1 missing cell\(s\) in the printed rows/);
  assert.equal((html.match(/class="missing-marker"/g)||[]).length,1);
+});
+
+test('Excel PDF import recovers actual formatted-hidden 9 and zero, leaves truly empty cells, and preserves the cleaning workflow',async()=>{
+ const XLSX=await import('xlsx');
+ const wb=XLSX.utils.book_new();
+ const headers=['Product ID','Product Name','Category','Supplier Name','Unit Cost','Retail Price','Opening Stock','Units Sold','Closing Stock','Reorder Point','Stock Status'];
+ const rows=Array.from({length:1000},(_,i)=>['PRD-'+(1001+i),'Inventory item '+(i+1),i%4?'Accessories':'Long category name that wraps cleanly','Example Supplier',i%2?'6.40 $':'$12.71',i%2?'10.27 $':'$10.27',125,i===51?9:i===52?0:i===53?null:45,80,20,'In Stock']);
+ const ws=XLSX.utils.aoa_to_sheet([headers,...rows]);
+ ws.H53.z=';;;';ws.H54.z='0;0;;@'; // exact raw numeric 9 and 0, display suppressed
+ XLSX.utils.book_append_sheet(wb,ws,'Retail Inventory');
+ const file=new File([XLSX.write(wb,{bookType:'xlsx',type:'array'})],'01 Retail Inventory.xlsx');
+ let result;
+ globalThis.self={postMessage:data=>{result=data;}};
+ try{
+  // The worker was loaded by an earlier test; reload under a distinct module URL.
+  await import('../src/components/clientToolWorker.ts?pdf-hidden-numbers');
+  await self.onmessage({data:{file,id:'cleaning'}});
+  assert.equal(result.issues.length,0);assert.equal(result.tables[0].rows[51][7],'');assert.equal(result.tables[0].rows[52][7],'');
+  await self.onmessage({data:{file,id:'pdf',preserveHiddenNumbers:true}});
+  assert.equal(result.issues.length,0);
+  const t=preparePdfTable(result.tables[0]);
+  assert.equal(t.rows.length,1000);assert.equal(t.rows[51][0],'PRD-1052');assert.equal(t.rows[51][7],'9');assert.equal(t.rows[52][7],'0');assert.equal(t.rows[53][7],'');
+  assert.ok(t.notes.some(n=>n.includes('2 hidden numeric')));
+  const q=pdfQuality(t.headers,t.rows);
+  assert.equal(q.columns[7].missing,1);assert.equal(q.kpis.find(k=>k.header==='Units Sold').count,999);
+  const html=printHtml('01 Retail Inventory — Retail Inventory','fixture',t.headers,t.rows,pdfScope(1,1000,1000,1000,11),'landscape',{summary:q});
+  const blocks=[...html.matchAll(/<tbody class="print-row(?: even)?" data-row="(\d+)">([\s\S]*?)<\/tbody>/g)];
+  assert.equal(blocks.length,1000);
+  blocks.forEach((m,i)=>{assert.equal(Number(m[1]),i+1);assert.equal((m[2].match(/<tr>/g)||[]).length,1);assert.equal((m[2].match(/<td(?: |>)/g)||[]).length,11);assert.ok(m[2].includes('PRD-'+(1001+i)));});
+  assert.match(blocks[51][2],/>9<\/bdi><\/td>/);assert.match(blocks[52][2],/>0<\/bdi><\/td>/);
+  assert.ok(!blocks[51][2].includes('missing-marker'));assert.ok(blocks[53][2].includes('missing-marker'));
+  for(const identifier of [1017,1018,1019,1020,1021,1022,1023,1034]){
+   const row=blocks[identifier-1001][2];assert.match(row,/class="cell-token">\$(?:6\.40|12\.71)<\/bdi>/);assert.match(row,/class="cell-token">\$10\.27<\/bdi>/);
+  }
+  assert.match(html,/<span class="summary-token">n=1,000<\/span>/);assert.match(html,/<span>0 \(0\.00%\)<\/span>/);
+  assert.match(html,/<span>1 \(0\.10%\)<\/span>/);
+  assert.match(html,/tbody\.print-row td\{break-inside:avoid;page-break-inside:avoid\}/);
+  assert.match(html,/\.cell-token\{display:inline-block;white-space:nowrap;direction:ltr;unicode-bidi:isolate;overflow:visible/);
+  assert.match(html,/\.data-table\{border-collapse:separate;border-spacing:0/);
+  assert.ok(!html.includes('n-1,000'));assert.ok(!html.includes('0-0.00%'));
+  assert.equal(pdfDisplayValue('Unit Cost','\u200f6.40 $\u202c','number'),'$6.40');
+  assert.equal(pdfDisplayValue('Retail Price','\u202e$10.27\u202c','number'),'$10.27');
+  // Small counts use the original numeric data, not a falsey test or guessed ID-specific fix.
+  assert.deepEqual([0,1,9].map(n=>pdfDisplayValue('Units Sold',String(n),'number')),['0','1','9']);
+ }finally{delete globalThis.self;}
 });

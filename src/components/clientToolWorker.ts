@@ -1,7 +1,7 @@
 import * as XLSX from 'xlsx';
 import {MAX_CELLS,MAX_COLUMNS,MAX_ROWS,parseDelimited,tableFromMatrix,type SheetTable} from './clientToolData.ts';
-self.onmessage=async(event:MessageEvent<{file:File;id:string}>)=>{
- const {file,id}=event.data,tables:SheetTable[]=[],issues:string[]=[];
+self.onmessage=async(event:MessageEvent<{file:File;id:string;preserveHiddenNumbers?:boolean}>)=>{
+ const {file,id,preserveHiddenNumbers=false}=event.data,tables:SheetTable[]=[],issues:string[]=[];
  try{
   const buffer=await file.arrayBuffer();
   if(/\.(csv|tsv)$/i.test(file.name)){
@@ -20,7 +20,21 @@ self.onmessage=async(event:MessageEvent<{file:File;id:string}>)=>{
      // Formatted cell text preserves displayed dates, leading zeros, and Excel ID formatting.
      const raw=XLSX.utils.sheet_to_json<unknown[]>(sheet,{header:1,raw:false,defval:'',blankrows:true});
      const matrix=raw.map(r=>Array.from({length:r.length},(_,j)=>String(r[j]??'')));
-     const table=tableFromMatrix(matrix,file.name,name,id+'-'+i);cells+=table.rows.length*table.headers.length;tables.push(table);
+     // Excel custom formats can intentionally display numeric 0 or 9 as
+     // empty strings. For PDF only, recover a real numeric cell when its
+     // formatted display is blank; never infer a value for an empty cell.
+     let recovered=0;
+     if(preserveHiddenNumbers){
+      const start=XLSX.utils.decode_range(sheet['!ref']).s;
+      for(let r=0;r<matrix.length;r++)for(let c=0;c<matrix[r].length;c++){
+       if(matrix[r][c].trim()!=='')continue;
+       const cell=sheet[XLSX.utils.encode_cell({r:r+start.r,c:c+start.c})];
+       if(cell?.t==='n'&&typeof cell.v==='number'&&Number.isFinite(cell.v)){matrix[r][c]=String(cell.v);recovered++;}
+      }
+     }
+     const table=tableFromMatrix(matrix,file.name,name,id+'-'+i);
+     if(recovered)table.notes.push(recovered+' hidden numeric value(s) recovered from the original Excel cells for the PDF view; workbook unchanged.');
+     cells+=table.rows.length*table.headers.length;tables.push(table);
     }catch(e){issues.push(name+': '+(e instanceof Error?e.message:'Worksheet could not be read.'));}
    }
   }
