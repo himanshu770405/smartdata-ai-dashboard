@@ -19,7 +19,7 @@ function fixture(rows,order='mdy'){
   return {created:'2026-12-20T00:00:00.000Z',tables:[{id:'sales',name:'500000-Sales-Records.7z / 500000 Sales Records.csv',headers:Object.keys(row(123456789,'9/5/2012')),rows,preview:true,total:500000,input:500000,blank:0,duplicates:0,missing:0,analytics:{schemaVersion:25,metric:'Units',dateColumn:'Order Date',dateOrder:order,fieldTypes:[{name:'Ticket',kind:'identifier'}],total:2499568055,records:500000,aggregationLabel:'Sum',scope:{records:500000,totalRows:500000},groups:[],trend:{labels:['2012-09-01','2013-10-01'],values:[2000,3000]}}}],relationships:[],connected:[],activeId:'sales',activeSlide:'sales',query:'',section:'Data explorer',rankMode:'top',rankCount:'10'};
 }
 function render(data,mode='interactive'){
-  const html=makeHtml(data,mode),main=new Element('main'),body=new Element('body');body.dataset={mode,release:/data-release="([^"]+)"/.exec(html)[1]};
+  const html=typeof data==='string'?data:makeHtml(data,mode),main=new Element('main'),body=new Element('body');body.dataset={mode,release:/data-release="([^"]+)"/.exec(html)[1]};
   const match=/<script id="report-data"[^>]*>([\s\S]*?)<\/script><script>([\s\S]*?)<\/script>/.exec(html);
   assert.ok(match,'expected self-contained data and inline report script');
   const payload=new Element('script');payload.textContent=match[1];
@@ -70,7 +70,49 @@ test('clean titles, technical inventory, conditional tabs and SVG axes survive b
 test('CSP, JSON escaping, release, original data and constant/single-point charts remain intact',()=>{
  const data=fixture([row('</script><img src=x onerror=alert(1)>','9/5/2012')]);data.tables[0].analytics.trend={labels:['2012-09-05'],values:[1.5]};
  const before=JSON.stringify(data),r=render(data);
- assert.equal(JSON.stringify(data),before);assert.match(r.html,/connect-src 'none'/);assert.match(r.html,/default-src 'none'/);assert.match(r.html,/data-release="1\.0\.1"/);
+ assert.equal(JSON.stringify(data),before);assert.match(r.html,/connect-src 'none'/);assert.match(r.html,/default-src 'none'/);assert.match(r.html,/data-release="1\.0\.2"/);
  assert.equal((r.html.match(/<script\b/g)||[]).length,2);assert.doesNotMatch(r.html,/<img src=x/);
  assert.equal(r.dataRows()[0][0],'</script><img src=x onerror=alert(1)>');assert.ok(r.main.querySelectorAll('svg')[0].querySelectorAll('text').some(e=>e.textContent==='1.5'));
 });
+
+test('city folding merges captured additive aliases but does not add averages or distinct counts',()=>{
+ const data=fixture([row(1,'9/5/2012')]);
+ data.tables[0].analytics.groups=[
+   {column:'geolocation_city',labels:['sao paulo','são paulo','curitiba'],values:[79927,19718,11263],groupCount:8010,aggregationLabel:'Record count'},
+   {column:'customer_city',labels:['sao paulo','são paulo'],values:[3,5],groupCount:2,aggregationLabel:'Average'},
+   {column:'seller_city',labels:['sao paulo','são paulo'],values:[2,3],groupCount:2,aggregationLabel:'Distinct count'}
+ ];
+ const before=JSON.stringify(data),r=render(data);
+ assert.equal(JSON.stringify(data),before);
+ assert.match(r.main.textContent,/99,645/);assert.match(r.main.textContent,/duplicate embedded spellings merged/);
+ assert.match(r.main.textContent,/Original variants kept separate/);
+ assert.match(r.main.textContent,/Sao Paulo \[são paulo\]/);
+ const bars=r.main.querySelectorAll('div').filter(e=>e.className==='barrow');
+ assert.ok(bars.some(e=>e.children[0].textContent==='Sao Paulo'&&e.children[2].textContent==='99,645'));
+ assert.ok(!bars.some(e=>e.children[2].textContent==='79,927'||e.children[2].textContent==='19,718'));
+});
+test('format money, percentages and category labels without changing embedded raw values',()=>{
+ const data=fixture([{'Order ID':'00987654321','Order Date':'9/5/2012','product_category_name_english':'fashio_female_clothing','customer_city':'são paulo',freight_value:'2198275.640000228'}]);
+ data.tables[0].headers=Object.keys(data.tables[0].rows[0]);
+ data.tables[0].analytics.groups=[{column:'product_category_name_english',labels:['costruction_tools_garden','costruction_tools_tools','fashio_female_clothing'],values:[2198275.640000228,1234.5,99],aggregationLabel:'Sum · freight_value'}];
+ data.connected=[{name:'Olist',memberIds:['sales'],report:{charts:[],insights:[],kpis:[{label:'Late deliveries (%)',value:6.773705377503212},{label:'Recorded payments',value:16008872.119999077}],scope:{records:1,totalRows:1}}}];
+ const before=JSON.stringify(data);const r=render(data);
+ assert.equal(JSON.stringify(data),before);
+ assert.match(r.main.textContent,/Construction Tools Garden/);
+ assert.match(r.main.textContent,/Construction Tools Tools/);
+ assert.match(r.main.textContent,/Fashion Female Clothing/);
+ assert.deepEqual(r.dataRows()[0],['00987654321','9/5/2012','Fashion Female Clothing','Sao Paulo','21,98,275.64']);
+ assert.doesNotMatch(r.main.textContent,/2198275\.640000228/);
+ r.click('Business insights');assert.match(r.main.textContent,/6\.77%/);assert.match(r.main.textContent,/1,60,08,872\.12/);
+ assert.match(r.html,/fashio_female_clothing/);
+});
+test('missing or malformed report fields degrade gracefully, and no tab is blank',()=>{
+ for(const data of [{},{tables:null,connected:null,relationships:[],advanced:null},{tables:[null,{id:'x',name:'Partial',headers:null,rows:[null,{'Column':'abc'}],analytics:{schemaVersion:25,scope:null,groups:[null,{column:'city',labels:['São Paulo'],values:null}],quality:null,statistics:null}}],relationships:[null,{a:null,b:null}],connected:[null,{report:{kpis:null,charts:[null,{labels:['test'],values:null}],keyInsights:null,insights:null}}],advanced:{},activeSlide:'x'}]){
+  const r=render(data);
+  assert.match(r.main.textContent,/SmartData AI/);
+  const nav=r.main.querySelectorAll('nav')[0].querySelectorAll('button');
+  for(const b of nav){b.onclick();assert.ok(r.main.querySelectorAll('h2').length);assert.doesNotMatch(r.main.textContent,/Some saved fields could not be displayed/)}
+ }
+ const r=render(null);assert.match(r.main.textContent,/Report data is missing or incomplete/);
+});
+
