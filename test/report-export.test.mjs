@@ -1,0 +1,76 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { makeHtml } from '../src/components/reportExport.ts';
+
+// Exercise the exact inline script emitted to offline HTML without any network or browser dependencies.
+class Element {
+  constructor(tag){this.tagName=tag;this.children=[];this._text='';this.attrs={};this.dataset={};this.style={setProperty(){}};this.className='';this.classList={toggle:()=>{}}}
+  set textContent(v){this._text=String(v);this.children=[]}
+  get textContent(){return this._text+this.children.map(x=>x.textContent).join('')}
+  append(...nodes){this.children.push(...nodes)}
+  replaceChildren(...nodes){this.children=nodes;this._text=''}
+  setAttribute(k,v){this.attrs[k]=String(v)}
+  removeAttribute(k){delete this.attrs[k]}
+  querySelectorAll(tag){return this.children.flatMap(c=>[...(c.tagName===tag?[c]:[]),...c.querySelectorAll(tag)])}
+}
+const row=(id,date,units=2000)=>({'Order ID':id,'Order Date':date,'Fiscal Year':2012,'Postal Code':'00123',Ticket:987654321,Units:units});
+function fixture(rows,order='mdy'){
+  return {created:'2026-12-20T00:00:00.000Z',tables:[{id:'sales',name:'500000-Sales-Records.7z / 500000 Sales Records.csv',headers:Object.keys(row(123456789,'9/5/2012')),rows,preview:true,total:500000,input:500000,blank:0,duplicates:0,missing:0,analytics:{schemaVersion:25,metric:'Units',dateColumn:'Order Date',dateOrder:order,fieldTypes:[{name:'Ticket',kind:'identifier'}],total:2499568055,records:500000,aggregationLabel:'Sum',scope:{records:500000,totalRows:500000},groups:[],trend:{labels:['2012-09-01','2013-10-01'],values:[2000,3000]}}}],relationships:[],connected:[],activeId:'sales',activeSlide:'sales',query:'',section:'Data explorer',rankMode:'top',rankCount:'10'};
+}
+function render(data,mode='interactive'){
+  const html=makeHtml(data,mode),main=new Element('main'),body=new Element('body');body.dataset={mode,release:/data-release="([^"]+)"/.exec(html)[1]};
+  const match=/<script id="report-data"[^>]*>([\s\S]*?)<\/script><script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(match,'expected self-contained data and inline report script');
+  const payload=new Element('script');payload.textContent=match[1];
+  const document={body,querySelector:s=>s==='main'?main:null,getElementById:()=>payload,createElement:t=>new Element(t),createElementNS:(_,t)=>new Element(t)};
+  vm.runInNewContext(match[2],{document,window:{print(){}},console,Intl,Date});
+  const labelInput=(name)=>main.querySelectorAll('label').find(e=>e._text===name)?.children.find(c=>c.tagName==='input');
+  const click=(text)=>main.querySelectorAll('button').find(e=>e.textContent===text).onclick();
+  const fill=(name,value)=>{const e=labelInput(name);assert.ok(e,name);e.value=value;e.oninput()};
+  const explorer=()=>main.querySelectorAll('section').find(e=>e.children.some(c=>c.tagName==='h3'&&c.textContent.startsWith('Data explorer ·')));
+  const dataRows=()=>explorer().querySelectorAll('tbody').at(-1)?.children.map(tr=>tr.children.map(td=>td.textContent))||[];
+  return {html,main,fill,click,explorer,dataRows};
+}
+test('same-day US source dates and ISO timestamps do not shift in IST or negative-offset timezones',()=>{
+ const rows=[row(123456789,'9/5/2012'),row(123456790,'9/4/2012'),row(123456791,'9/6/2012'),row(123456792,'2012-09-05T00:00:00+05:30'),row(123456793,'2012-09-05'),row(123456794,'9/31/2012'),row(123456795,'2/29/2012'),row(123456796,'2/29/2011')];
+ const old=process.env.TZ;
+ try{for(const tz of ['Asia/Kolkata','America/Los_Angeles','UTC']){
+  process.env.TZ=tz;const r=render(fixture(rows));r.fill('Start date','05/09/2012');r.fill('End date','05/09/2012');
+  assert.deepEqual(r.dataRows().map(r=>r[0]),['123456789','123456792','123456793'],tz);
+  r.fill('Start date','');r.fill('End date','29/02/2012');assert.deepEqual(r.dataRows().map(r=>r[0]),['123456795']);
+  r.fill('End date','31/09/2012');assert.match(r.explorer().textContent,/Enter valid dates/);
+ }}finally{if(old===undefined)delete process.env.TZ;else process.env.TZ=old}
+});
+test('source order uses metadata, mixed ambiguous dates are excluded, and old captured US dates infer correctly',()=>{
+ const indian=render(fixture([row(100,'5/9/2012'),row(101,'9/5/2012')],'dmy'));indian.fill('Start date','05/09/2012');indian.fill('End date','05/09/2012');assert.deepEqual(indian.dataRows().map(r=>r[0]),['100']);
+ const mixed=render(fixture([row(100,'13/9/2012'),row(101,'9/13/2012'),row(102,'9/5/2012')],'mixed'));mixed.fill('Start date','13/09/2012');mixed.fill('End date','13/09/2012');assert.deepEqual(mixed.dataRows().map(r=>r[0]),['100','101']);
+ const old=fixture([row(100,'9/13/2012'),row(101,'9/5/2012')]);delete old.tables[0].analytics.dateOrder;const inferred=render(old);inferred.fill('Start date','05/09/2012');inferred.fill('End date','05/09/2012');assert.deepEqual(inferred.dataRows().map(r=>r[0]),['101']);
+});
+test('raw identifiers, padded codes and year values remain unchanged; only measures are formatted',()=>{
+ const data=fixture([row(123456789,'9/5/2012')]);for(const mode of ['interactive','static']){
+  const r=render(data,mode);const actual=r.dataRows()[0];
+  assert.deepEqual(actual,['123456789','9/5/2012','2012','00123','987654321','2,000']);
+  assert.ok(r.main.querySelectorAll('strong').some(e=>e.textContent==='2,49,95,68,055'));
+  assert.match(r.html,/\.kpi strong\{[^}]*white-space:nowrap[^}]*font-size:clamp\(16px,2\.4vw,24px\)/);
+ }
+});
+test('clean titles, technical inventory, conditional tabs and SVG axes survive both export modes',()=>{
+ const data=fixture([row(123456789,'9/5/2012')]);
+ const r=render(data);const tabs=r.main.querySelectorAll('nav')[0].querySelectorAll('button').map(e=>e.textContent);
+ assert.deepEqual(tabs,['Connected overview','Data quality','Sales Records Analysis']);
+ const svg=r.main.querySelectorAll('svg')[0];assert.ok(svg);const labels=svg.querySelectorAll('text').map(e=>e.textContent);
+ for(const v of ['2012-09-01','2013-10-01','2,000','3,000'])assert.ok(labels.includes(v),v);
+ r.click('Connected overview');assert.match(r.main.textContent,/500000-Sales-Records\.7z \/ 500000 Sales Records\.csv/);
+ const print=render(data,'static');assert.equal(print.main.querySelectorAll('h2').some(e=>['Business insights','Relationships'].includes(e.textContent)),false);
+ assert.match(print.html,/@media print/);assert.ok(print.main.querySelectorAll('svg').length);
+ const nonempty=fixture([row(1,'9/5/2012')]);nonempty.connected=[{name:'sales.zip',memberIds:['sales'],report:{kpis:[],charts:[],insights:[]}}];nonempty.relationships=[{a:{id:'sales',name:nonempty.tables[0].name},b:{id:'sales',name:nonempty.tables[0].name},ha:'Order ID',hb:'Order ID',matches:1,coverageA:1,coverageB:1,qualified:true,uniqueA:true,uniqueB:true}];
+ const saved=render(nonempty).main.querySelectorAll('nav')[0].querySelectorAll('button').map(e=>e.textContent);assert.ok(saved.includes('Business insights'));assert.ok(saved.includes('Relationships'));
+});
+test('CSP, JSON escaping, release, original data and constant/single-point charts remain intact',()=>{
+ const data=fixture([row('</script><img src=x onerror=alert(1)>','9/5/2012')]);data.tables[0].analytics.trend={labels:['2012-09-05'],values:[1.5]};
+ const before=JSON.stringify(data),r=render(data);
+ assert.equal(JSON.stringify(data),before);assert.match(r.html,/connect-src 'none'/);assert.match(r.html,/default-src 'none'/);assert.match(r.html,/data-release="1\.0\.1"/);
+ assert.equal((r.html.match(/<script\b/g)||[]).length,2);assert.doesNotMatch(r.html,/<img src=x/);
+ assert.equal(r.dataRows()[0][0],'</script><img src=x onerror=alert(1)>');assert.ok(r.main.querySelectorAll('svg')[0].querySelectorAll('text').some(e=>e.textContent==='1.5'));
+});

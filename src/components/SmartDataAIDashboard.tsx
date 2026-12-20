@@ -10,7 +10,7 @@ type FieldPolicy={name:string;kind:string;allowed:string[];defaultAggregation:st
 type Scope={filtered:boolean;records:number;totalRows:number;filters:string[];rankCount?:number;rankMode?:string;trendGrain?:string};
 type Series={column:string;labels:string[];values:number[];groupCount?:number;aggregationLabel?:string};
 type ServerAnalytics={metric:string;metrics:string[];dimensions:string[];dateColumn:string;dateOrder?:string;quality:{name:string;present:number;missing:number}[];records:number;total:number|null;schemaVersion?:number;keyInsights?:string[];fieldTypes?:FieldPolicy[];aggregationLabel?:string;correction?:string;scope?:Scope;groups:Series[];ranking:Series;trend:{labels:string[];values:number[];groupCount?:number;aggregationLabel?:string};preview:Row[];aggregation?:string;page?:number;statistics?:{count:number;mean:number|null;min:number|null;max:number|null;stddev:number|null}|null};
-const DASHBOARD_VERSION='2.8';
+import { RELEASE_VERSION, SERVER_ENGINE_VERSION } from '../version';
 const BACKEND=String(import.meta.env.VITE_API_BASE_URL||'').replace(/\/$/,'');
 const norm = (v:unknown) => String(v ?? '').trim().toLowerCase().replace(/\s+/g,' ');
 const num = (v:unknown):number|null => {
@@ -411,6 +411,6 @@ export function SmartDataAIDashboard(){
  {section!=='Advanced Report'&&(!active?.serverAnalytics||section==='Data relationships'||section==='Data quality')&&<div className="panel table"><div className="tablehead"><div><b>Data explorer</b><div className="muted">{active?.name} · {active?.large?"preview":"cleaned records"}</div></div><button className="btn" onClick={exportCsv}>↓ {isPreview?"Download preview CSV":"Download clean CSV"}</button></div><div className="tablewrap"><table><thead><tr>{displayHeaders.map(h=><th key={h}>{h.replace(/_name$/i,' name')}</th>)}</tr></thead><tbody>{visible.slice(0,100).map((r,i)=><tr key={i}>{displayHeaders.map(h=>{const v=displayValue(r,h);return <td key={h}>{typeof v==='number'?fmt(v):String(v??'—')}</td>;})}</tr>)}</tbody></table>{!visible.length&&<p className="muted" style={{padding:20}}>No matching records.</p>}</div><div className="foot">Showing {Math.min(visible.length,100)} of {fmt(visible.length)} rows · {headers.length} columns · {fmt(active?.fullRowCount??rows.length)} cleaned rows</div></div>}
  </>}
  </>}
- <footer className="muted" style={{textAlign:'center',padding:18}}>SMARTDATA AI · Dashboard v{DASHBOARD_VERSION} · Server matching engine v{DASHBOARD_VERSION}</footer></div></section></main></ClientContext.Provider>;
+ <footer className="muted" style={{textAlign:'center',padding:18}}>SMARTDATA AI · Dashboard v{RELEASE_VERSION} · Server matching engine v{SERVER_ENGINE_VERSION}</footer></div></section></main></ClientContext.Provider>;
 }
 
