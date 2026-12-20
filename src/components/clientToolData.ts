@@ -1,4 +1,4 @@
-export type SheetTable={id:string;file:string;sheet:string;headers:string[];rows:string[][];notes:string[]};
+export type SheetTable={id:string;file:string;sheet:string;headers:string[];rows:string[][];notes:string[];unnamedColumns?:number[]};
 export type CleanOptions={trim:boolean;blank:boolean;duplicates:boolean;fill:string};
 export type RowFilter={column:number;op:'contains'|'equals'|'not-contains'|'empty'|'nonempty';value:string};
 export const MAX_FILE_BYTES=25*1024*1024, MAX_ROWS=200_000, MAX_CELLS=2_000_000, MAX_COLUMNS=200;
@@ -15,7 +15,8 @@ export function tableFromMatrix(matrix:string[][],file:string,sheet:string,id:st
  const notes:string[]=[];if(first)notes.push(first+' blank line(s) before the header ignored.');
  if(records.some(r=>r.length!==matrix[first].length))notes.push('Uneven row widths: missing cells padded; extra columns retained.');
  const headers=safeHeaders(Array.from({length:width},(_,i)=>matrix[first][i]??''));
- return {id,file,sheet,headers,rows:records.map(r=>Array.from({length:width},(_,i)=>r[i]??'')),notes};
+ const unnamedColumns=Array.from({length:width},(_,i)=>i).filter(i=>!(matrix[first][i]??'').replace(/^\uFEFF/,'').trim());
+ return {id,file,sheet,headers,rows:records.map(r=>Array.from({length:width},(_,i)=>r[i]??'')),notes,unnamedColumns};
 }
 export function parseDelimited(text:string):string[][]{
  text=text.replace(/^\uFEFF/,'');
@@ -65,7 +66,4 @@ export function csvCell(value:string){
  return '"'+literal.replace(/"/g,'""')+'"';
 }
 export const makeCsv=(headers:string[],rows:string[][])=>'\uFEFF'+[headers,...rows].map(r=>r.map(csvCell).join(',')).join('\r\n');
-const esc=(value:string)=>value.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
-export function printHtml(title:string,source:string,headers:string[],rows:string[][],scope:string,orientation:'portrait'|'landscape'){
- return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'"><title>'+esc(title)+'</title><style>@page{size:A4 '+orientation+';margin:12mm}*{box-sizing:border-box}body{font:12px system-ui,sans-serif;color:#182230;background:#fff;margin:24px}h1{font-size:21px;margin:0 0 8px;overflow-wrap:anywhere}p{margin:0 0 12px;color:#475569;font-size:11px;overflow-wrap:anywhere}table{width:100%;border-collapse:collapse;table-layout:fixed}thead{display:table-header-group}th,td{border:1px solid #d7dee9;padding:6px;text-align:left;white-space:pre-wrap;overflow-wrap:break-word;vertical-align:top}th{background:#e8e9f5;color:#212c43;font-weight:700}tr{break-inside:avoid}td.num{text-align:right;font-variant-numeric:tabular-nums}tbody tr:nth-child(even){background:#f6f8fb}@media print{body{margin:0}th,tbody tr:nth-child(even){print-color-adjust:exact;-webkit-print-color-adjust:exact}}</style></head><body><h1>'+esc(title)+'</h1><p>'+esc(source)+' · '+esc(scope)+'</p><table><thead><tr>'+headers.map(h=>'<th>'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(v=>'<td'+(/^-?\d+(?:\.\d+)?$/.test(v)&&!/^0\d/.test(v)?' class="num"':'')+'>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</tbody></table></body></html>';
-}
+export {printHtml} from './pdfTableExport.ts';

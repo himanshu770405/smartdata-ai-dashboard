@@ -3,3 +3,9 @@
 @media(max-width:760px){.tool-form,.tool-filter{grid-template-columns:repeat(2,minmax(0,1fr))}.client-tool .actions{gap:8px}.client-tool .actions .btn{min-height:42px}.client-tool .head{align-items:flex-start}.tool-entry-grid{grid-template-columns:1fr}.tool-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.tool-stats strong{font-size:18px}}
 @media(max-width:360px){.tool-form,.tool-filter{grid-template-columns:1fr}}
 
+/* Compact PDF export controls and truthful scope. No source mutation. */
+.client-tool .fixed-cell{white-space:nowrap;direction:ltr;unicode-bidi:isolate;font-variant-numeric:tabular-nums}
+.pdf-option{display:flex;align-items:flex-start;gap:9px;font-size:12px;line-height:1.5;color:#d5deed}.pdf-option input{accent-color:#9a82ff;flex-shrink:0;margin:2px 0 0}
+.pdf-export-scope{display:grid;gap:5px;border:1px solid #374965;border-radius:9px;padding:12px;background:#152337;color:#c6d5eb;font-size:12px;line-height:1.5}.pdf-export-scope b{color:#e3ebf9}
+.pdf-caution{padding:10px 12px;background:#352e22;border:1px solid #655435;border-radius:8px;color:#f0dba8}
+.pdf-quality-review{border:1px solid #303d55;border-radius:9px;padding:10px}.pdf-quality-review .tool-stats{margin:10px 0}.pdf-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:8px;margin:10px 0}.pdf-kpi-grid .panel{display:grid;gap:5px;overflow-wrap:break-word}.pdf-kpi-grid span{font-size:11px;color:#b7c3d8}.pdf-kpi-grid b{font-size:17px;color:#e6ecf7;font-variant-numeric:tabular-nums}.tool-scroll td.pdf-quality-note{white-space:normal;min-width:210px;max-width:350px;overflow-wrap:anywhere}
