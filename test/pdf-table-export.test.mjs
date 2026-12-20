@@ -154,7 +154,7 @@ test('semantic numeric columns align blank cells; inferred measures and names us
  assert.ok(html.includes('<td class="fixed number" dir="ltr"><bdi dir="ltr" class="cell-token">N/A</bdi></td>'));
  assert.ok(html.includes('<td>0007</td>'));assert.ok(html.includes('<td class="status"><span class="missing-marker"'));
  const ui=readFileSync(new URL('../src/components/ClientTools.tsx',import.meta.url),'utf8');
- assert.match(ui,/useState<Orientation>\('landscape'\)/);
+ assert.match(ui,/useState<PdfOrientation>\('auto'\)/);
 });
 
 test('display-only dollar normalization preserves exact digits, signs and other currencies',()=>{

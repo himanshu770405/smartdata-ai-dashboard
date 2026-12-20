@@ -261,3 +261,12 @@ export function printHtml(title:string,source:string,headers:string[],rows:strin
  '</style></head><body><header><h1>'+escape(title)+'</h1><p>'+escape(source)+'</p><p>'+escape(scope)+'</p></header>'+
  (options.summary?summaryHtml(options.summary,options.sourceRows??options.summary.rowCount,rows.length):'')+legend+bands+'</body></html>';
 }
+
+export function pdfStatusDistribution(headers:string[],rows:string[][]){
+ const i=headers.findIndex(h=>/\b(stock status|status)\b/i.test(h.replace(/[_-]/g,' ')));
+ if(i<0)return undefined;
+ const values=new Map<string,number>();for(const row of rows){const label=row[i]?.trim()||'Unspecified';values.set(label,(values.get(label)||0)+1);}
+ const groups=[...values.entries()].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([label,count])=>({label,count}));
+ return {header:headers[i],groups:groups.length<=3?groups:[...groups.slice(0,2),{label:'Other categories',count:groups.slice(2).reduce((a,g)=>a+g.count,0)}]};
+}
+

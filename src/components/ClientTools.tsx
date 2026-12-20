@@ -1,6 +1,7 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {cleanTable,filterRows,makeCsv,MAX_FILE_BYTES,MAX_CELLS,type SheetTable,type CleanOptions,type RowFilter} from './clientToolData';
-import {preparePdfTable,pdfRange,pdfScope,pdfQuality,formatPdfMetric,pdfCellKind,planPrintLayout,printHtml,type ExportMode,type Orientation} from './pdfTableExport';
+import {preparePdfTable,pdfRange,pdfScope,pdfQuality,formatPdfMetric,pdfCellKind,planPrintLayout,printHtml,pdfStatusDistribution,type ExportMode,type Orientation} from './pdfTableExport';
+import type {ProfessionalPdfInput,ProfessionalPdfResult,PdfOrientation,PdfDensity} from './professionalPdf';
 export type ToolKind='cleaning'|'pdf';
 const fmt=new Intl.NumberFormat('en-IN').format;
 const defaultOptions:CleanOptions={trim:true,blank:true,duplicates:true,fill:''};
@@ -23,22 +24,58 @@ function Cleaning({table}:{table:SheetTable}){
 }
 function PdfTool({table}:{table:SheetTable}){
  const [query,setQuery]=useState(''),[filters,setFilters]=useState<RowFilter[]>([]),[sort,setSort]=useState(-1),[direction,setDirection]=useState<'asc'|'desc'>('asc');
- const [selected,setSelected]=useState(()=>table.headers.map((_,i)=>i)),[title,setTitle]=useState(()=>safeName(table.file)+' — '+table.sheet),[orientation,setOrientation]=useState<Orientation>('landscape');
+ const [selected,setSelected]=useState(()=>table.headers.map((_,i)=>i)),[title,setTitle]=useState(()=>safeName(table.file)+' — '+table.sheet),[orientation,setOrientation]=useState<PdfOrientation>('auto'),[density,setDensity]=useState<PdfDensity>('compact');
  const [mode,setMode]=useState<ExportMode>('summary'),[includeSummary,setIncludeSummary]=useState(true),[start,setStart]=useState('1'),[end,setEnd]=useState(''),[status,setStatus]=useState(''),[confirmed,setConfirmed]=useState(false);
  const filtered=useMemo(()=>filterRows(table.rows,query,filters,sort,direction),[table,query,filters,sort,direction]);
  const columns=useMemo(()=>table.headers.map((_,i)=>i).filter(i=>selected.includes(i)),[table,selected]);
  const headers=useMemo(()=>columns.map(i=>table.headers[i]),[columns,table]);
  const rows=useMemo(()=>filtered.map(r=>columns.map(i=>r[i]??'')),[filtered,columns]);
  const range=pdfRange(rows.length,headers.length,mode,start,end);
- const effectiveOrientation:Orientation=headers.length>6?'landscape':orientation;
+ const effectiveOrientation:Orientation=headers.length>6?'landscape':orientation==='auto'?'portrait':orientation; // legacy Print / HTML fallback only
  const printed=useMemo(()=>range.valid?rows.slice(range.first-1,range.last):[],[rows,range.valid,range.first,range.last]);
  const analysis=useMemo(()=>pdfQuality(headers,rows),[headers,rows]);
  const layoutState=useMemo(()=>{if(!range.valid)return {layout:null,error:range.error};try{return {layout:planPrintLayout(headers,printed,effectiveOrientation),error:''};}catch(e){return {layout:null,error:e instanceof Error?e.message:'Unable to lay out this PDF.'};}},[range.valid,range.error,headers,printed,effectiveOrientation]);
  const groups=layoutState.layout?.bands.length??0,large=mode==='full'&&range.valid&&(range.count>100||groups>1);
- useEffect(()=>{setConfirmed(false);setStatus('');},[rows,range.first,range.last,mode,effectiveOrientation,includeSummary]);
- const valid=range.valid&&!!layoutState.layout&&(!large||confirmed);
+ const [pdfBusy,setPdfBusy]=useState(false),[pdfInfo,setPdfInfo]=useState('');
+ const pdfWorker=useRef<Worker|null>(null),job=useRef(0),pdfMounted=useRef(true),cancelPdf=useRef<(()=>void)|null>(null);
+ useEffect(()=>{pdfMounted.current=true;return()=>{pdfMounted.current=false;cancelPdf.current?.();pdfWorker.current?.terminate();job.current++;};},[]);
+ const categoryStatus=useMemo(()=>pdfStatusDistribution(headers,rows),[headers,rows]);
+ useEffect(()=>{cancelPdf.current?.();setConfirmed(false);setStatus('');setPdfInfo('');},[rows,range.first,range.last,mode,orientation,density,includeSummary,title]);
+ const directValid=range.valid&&(!large||confirmed)&&!pdfBusy;
+ const valid=directValid&&!!layoutState.layout;
  const filterChange=(index:number,patch:Partial<RowFilter>)=>setFilters(old=>old.map((f,i)=>i===index?{...f,...patch}:f));
  const html=()=>printHtml(title.trim()||'SmartData AI — Filtered table',table.file+' / '+table.sheet,headers,printed,pdfScope(range.first,range.last,rows.length,table.rows.length,headers.length),effectiveOrientation,{summary:mode==='summary'||includeSummary?analysis:undefined,sourceRows:table.rows.length,firstRow:range.first,layout:layoutState.layout??undefined});
+ const directPdf=(preview:boolean)=>{
+  if(!directValid)return;
+  const popup=preview?window.open('','_blank'):null;
+  if(preview&&!popup){setStatus('Preview window blocked. Allow pop-ups or use Download PDF.');return;}
+  if(popup){popup.opener=null;popup.document.title='Preparing PDF';popup.document.body.textContent='Preparing your SmartData AI PDF…';}
+  const request:ProfessionalPdfInput={title:title.trim()||'SmartData AI — Filtered table',source:table.file+' / '+table.sheet,headers,rows:printed,firstRow:range.first,matchingRows:rows.length,sourceRows:table.rows.length,orientation,density,summary:mode==='summary'||includeSummary?analysis:undefined,status:categoryStatus};
+  setPdfBusy(true);setPdfInfo('');setStatus('Preparing PDF…');
+  const current=++job.current;
+  let w:Worker;
+  try{w=new Worker(new URL('./professionalPdfWorker.ts',import.meta.url),{type:'module'});}catch{popup?.close();setPdfBusy(false);setStatus('PDF generator could not start. Retry or use Print / HTML export.');return;}
+  pdfWorker.current=w;
+  let timer:number;
+  const finish=()=>{window.clearTimeout(timer);w.terminate();if(pdfWorker.current===w){pdfWorker.current=null;cancelPdf.current=null;}if(pdfMounted.current&&current===job.current)setPdfBusy(false);};
+  const failure=(message:string)=>{finish();popup?.close();if(pdfMounted.current&&current===job.current)setStatus(message);};
+  cancelPdf.current=()=>{finish();popup?.close();job.current++;};
+  timer=window.setTimeout(()=>failure('PDF preparation took too long. Try a smaller range or use Print / HTML export.'),120000);
+  w.onerror=()=>failure('PDF generator stopped unexpectedly. Try a smaller range or use Print / HTML export.');
+  w.onmessage=(e:MessageEvent<{type:string;message?:string;result?:ProfessionalPdfResult}>)=>{
+   if(!pdfMounted.current||current!==job.current){finish();popup?.close();return;}
+   const data=e.data;
+   if(data.type==='progress'){setStatus(data.message||'Preparing PDF…');return;}
+   if(data.type==='error'||!data.result){failure(data.message||'PDF generation failed. Try Print / HTML export.');return;}
+   const result=data.result;finish();
+   const blob=new Blob([new Uint8Array(result.bytes)],{type:'application/pdf'});
+   if(popup&&!popup.closed){const url=URL.createObjectURL(blob);popup.location.replace(url);window.setTimeout(()=>URL.revokeObjectURL(url),300000);}
+   else download(blob,safeName(request.title)+'.pdf');
+   const info=fmt(result.pages.length)+' page(s) · A4 '+result.orientation+' · '+fmt(request.rows.length)+' rows · '+fmt(result.groups)+' column group(s)';
+   setPdfInfo(info);setStatus(popup&&!popup.closed?'PDF prepared. Use the viewer’s print or download controls.':'PDF downloaded.');
+  };
+  w.postMessage(request);
+ };
  const print=()=>{if(!valid)return;const popup=window.open('','_blank');if(!popup){setStatus('Print window blocked. Allow pop-ups or download the print-ready HTML, open it and use Print / Save as PDF.');return;}try{popup.opener=null;popup.document.open();popup.document.write(html());popup.document.close();popup.focus();let started=false;const startPrint=()=>{if(started||popup.closed)return;started=true;try{popup.print();}catch{setStatus('Use the new tab’s print menu to Save as PDF.');}};const fallback=window.setTimeout(startPrint,1500);const waitForLayout=()=>popup.requestAnimationFrame(()=>popup.requestAnimationFrame(()=>{window.clearTimeout(fallback);startPrint();}));if(popup.document.fonts)void popup.document.fonts.ready.then(waitForLayout,waitForLayout);else waitForLayout();setStatus('In the print dialog, select Save as PDF. Keep the recommended A4 '+effectiveOrientation+' layout. Actual page count depends on the print settings.');}catch{popup.close();setStatus('Unable to open print preview. Download print-ready HTML instead.');}};
  return <>
   <div className="panel tool-panel">
@@ -49,11 +86,12 @@ function PdfTool({table}:{table:SheetTable}){
   </div>
   <Stats items={[['Source rows',table.rows.length],['Matching rows',rows.length],['Selected columns',columns.length]]}/>
   <div className="panel tool-panel">
-   <div className="tool-table-head"><div><h2>PDF layout &amp; export</h2><p className="tool-help">Choose a compact report or explicitly export the full filtered table. Wider tables automatically use landscape and may be split into labeled column groups.</p></div></div>
+   <div className="tool-table-head"><div><h2>PDF layout &amp; export</h2><p className="tool-help">Generate a page-fit PDF with actual page numbers and repeated table headers. Auto layout chooses a suitable A4 orientation; very wide tables use numbered column groups.</p></div></div>
    <div className="tool-form">
     <label className="tool-field">Report title<input className="select" value={title} onChange={e=>setTitle(e.target.value)}/></label>
     <label className="tool-field">Export mode<select className="select" value={mode} onChange={e=>{setMode(e.target.value as ExportMode);setStart('1');setEnd('');setConfirmed(false);}}><option value="summary">Summary + Top 100 Rows</option><option value="full">Full Data Export</option></select></label>
-    <label className="tool-field">Page orientation<select className="select" value={effectiveOrientation} disabled={headers.length>6} onChange={e=>setOrientation(e.target.value as Orientation)}><option value="landscape">A4 landscape</option><option value="portrait">A4 portrait</option></select>{headers.length>6&&<small className="tool-help">Landscape required for more than 6 columns.</small>}</label>
+    <label className="tool-field">Page orientation<select className="select" value={orientation} disabled={pdfBusy} onChange={e=>setOrientation(e.target.value as PdfOrientation)}><option value="auto">Auto fit (recommended)</option><option value="portrait">A4 portrait</option><option value="landscape">A4 landscape</option></select></label>
+    <label className="tool-field">Row spacing<select className="select" value={density} disabled={pdfBusy} onChange={e=>setDensity(e.target.value as PdfDensity)}><option value="compact">Compact (more rows)</option><option value="standard">Standard</option><option value="comfortable">Comfortable</option></select></label>
     {mode==='full'&&<><label className="tool-field">First matching row<input className="select" inputMode="numeric" type="number" min="1" max={rows.length} value={start} onChange={e=>setStart(e.target.value)}/></label><label className="tool-field">Last matching row<input className="select" inputMode="numeric" type="number" min="1" max={rows.length} placeholder={'All ('+fmt(rows.length)+')'} value={end} onChange={e=>setEnd(e.target.value)}/></label></>}
    </div>
    {mode==='full'?<label className="pdf-option"><input type="checkbox" checked={includeSummary} onChange={e=>setIncludeSummary(e.target.checked)}/>Include executive summary and data quality banner</label>:<p className="tool-help">First {fmt(Math.min(rows.length,100))} matching rows in the current sort order. The summary covers all matching rows, including rows outside the sample.</p>}
@@ -63,10 +101,10 @@ function PdfTool({table}:{table:SheetTable}){
     {analysis.kpis.length>0&&<div className="pdf-kpi-grid">{analysis.kpis.slice(0,6).map(k=><div key={k.header} className="panel"><span>{k.header} · Average</span><b>{formatPdfMetric(k.average,k.unit)}</b><span>Min {formatPdfMetric(k.min,k.unit)} · Max {formatPdfMetric(k.max,k.unit)} · n={fmt(k.count)}</span></div>)}</div>}
     <div className="tool-scroll" tabIndex={0} aria-label="Data quality by selected column"><table><thead><tr><th>Column</th><th>Missing</th><th>Missing %</th><th>Review notes</th></tr></thead><tbody>{analysis.columns.map(c=><tr key={c.header}><td>{c.header}</td><td className="numeric-cell">{fmt(c.missing)}</td><td className="numeric-cell">{c.missingPct===null?'N/A':c.missingPct.toFixed(2)+'%'}</td><td className="pdf-quality-note">{c.hints.join(' ')||'No missing values or detected category variants'}</td></tr>)}</tbody></table></div>
    </details>
-   <div className="pdf-export-scope" role="status">{range.valid?<><b>{pdfScope(range.first,range.last,rows.length,table.rows.length,headers.length)}</b><span>{groups>1?groups+' column groups · matching row numbers repeated for alignment. ':''}{fmt(range.count)} raw rows will be printed; CSV includes all matching rows.</span></>:<b>{range.error}</b>}{layoutState.error&&range.valid&&<span>{layoutState.error}</span>}</div>
+   <div className="pdf-export-scope" role="status">{range.valid?<><b>{pdfScope(range.first,range.last,rows.length,table.rows.length,headers.length)}</b><span>{fmt(range.count)} raw rows will be exported; CSV includes all matching rows.</span></>:<b>{range.error}</b>}{pdfInfo&&<span>{pdfInfo}</span>}</div>
    {large&&<label className="pdf-option pdf-caution"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>I understand this full export can produce a large, multi-page PDF.</label>}
-   <div className="actions"><button className="btn primary" disabled={!valid} onClick={print}>Print / Save as PDF</button><button className="btn" disabled={!valid} onClick={()=>download(new Blob([html()],{type:'text/html;charset=utf-8'}),safeName(title||'filtered-table')+'.html')}>Download print-ready HTML</button><button className="btn" disabled={!columns.length||!rows.length} onClick={()=>download(new Blob([makeCsv(headers,rows)],{type:'text/csv;charset=utf-8'}),safeName(title||'filtered-table')+'-filtered.csv')}>Download filtered CSV</button></div>
-   {status&&<p role="status" className="tool-help">{status}</p>}
+   <div className="actions"><button className="btn primary" disabled={!directValid} onClick={()=>directPdf(false)}>{pdfBusy?'Preparing PDF…':'Download PDF'}</button><button className="btn" disabled={!directValid} onClick={()=>directPdf(true)}>Preview PDF</button><button className="btn" disabled={!valid} onClick={print}>Browser print (fallback)</button><button className="btn" disabled={!valid} onClick={()=>download(new Blob([html()],{type:'text/html;charset=utf-8'}),safeName(title||'filtered-table')+'.html')}>Download print-ready HTML</button><button className="btn" disabled={!columns.length||!rows.length} onClick={()=>download(new Blob([makeCsv(headers,rows)],{type:'text/csv;charset=utf-8'}),safeName(title||'filtered-table')+'-filtered.csv')}>Download filtered CSV</button></div>
+   {status&&<p role="status" className="tool-help">{status}</p>}{pdfBusy&&<progress aria-label="Preparing PDF"/>}<p className="tool-help">Direct PDF uses fixed A4 pages. Browser print / HTML is a separate fallback, with browser-controlled pagination and broader system font support.</p>{layoutState.error&&range.valid&&<p className="tool-help">Browser print fallback: {layoutState.error}</p>}
   </div>
   <ToolTable headers={headers} rows={rows}/>
  </>;
@@ -93,8 +131,8 @@ export default function ClientTools({kind}:{kind:ToolKind}){
  };
  const visibleTables=useMemo(()=>kind==='pdf'?tables.map(preparePdfTable):tables,[tables,kind]);
  const table=visibleTables.find(t=>t.id===active)||visibleTables[0];
- return <section className="client-tool"><div className="head"><div><div className="eyebrow">✦ SMARTDATA TOOLS</div><h1>{kind==='cleaning'?'Data Cleaning':'Excel / CSV to PDF'}</h1><p className="tool-help">{kind==='cleaning'?'Clean spreadsheets and download accurate, reusable data.':'Filter spreadsheets and create a clean, print-ready PDF table.'}</p></div><span className="tool-badge">Private browser processing</span></div>
+ return <section className="client-tool"><div className="head"><div><div className="eyebrow">✦ SMARTDATA TOOLS</div><h1>{kind==='cleaning'?'Data Cleaning':'Excel / CSV to PDF'}</h1><p className="tool-help">{kind==='cleaning'?'Clean spreadsheets and download accurate, reusable data.':'Filter spreadsheets and create a professional paginated PDF report.'}</p></div><span className="tool-badge">Private browser processing</span></div>
  <div className="panel tool-upload"><div><h2>{tables.length?'Add more spreadsheets':'Choose Excel or CSV files'}</h2><p className="tool-help">Excel, CSV, TSV · multiple files and sheets · up to 25 MB per file, 200,000 rows per table and 2 million cells per session.</p><p className="tool-help">Files are not sent to the server or saved in the analytics workspace. Leaving this tool clears the temporary files. Large datasets and archives belong in Analytics.</p></div><div className="actions"><label className={'btn primary tool-file'+(busy?' disabled':'')}>{busy?'Reading files…':'+ Choose files'}<input type="file" multiple accept=".csv,.tsv,.xls,.xlsx" disabled={!!busy} onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';void importFiles(files);}}/></label><button className="btn" disabled={!!busy||(!tables.length&&!issues.length)} onClick={()=>{setTables([]);setLoaded([]);setActive('');setIssues([]);}}>Clear tool files</button></div>{busy&&<div className="tool-loading" role="status">{busy}<progress/></div>}</div>
  {issues.length>0&&<details className="panel tool-details" open><summary>Import notes ({issues.length})</summary><ul>{issues.map((s,i)=><li key={i}>{s}</li>)}</ul></details>}
- {table?<><div className="panel tool-panel"><label className="tool-field">Active file / sheet<select className="select" value={table.id} onChange={e=>setActive(e.target.value)}>{visibleTables.map(t=><option key={t.id} value={t.id}>{t.file} / {t.sheet} · {fmt(t.rows.length)} rows</option>)}</select></label>{table.notes.map((s,i)=><p className="tool-help" key={i}>{s}</p>)}</div>{kind==='cleaning'?<Cleaning key={table.id} table={table}/>:<PdfTool key={table.id} table={table}/>}</>:<div className="empty tool-empty"><div className="tool-empty-icon">{kind==='cleaning'?'▦':'▤'}</div><h2>{kind==='cleaning'?'Your cleaning workspace is ready':'Your PDF workspace is ready'}</h2><p>{kind==='cleaning'?'Import a spreadsheet to review cleaning rules, duplicates, missing cells and export the cleaned result.':'Import a spreadsheet to select columns, filter rows and save a PDF using your browser’s print dialog.'}</p></div>}</section>;
+ {table?<><div className="panel tool-panel"><label className="tool-field">Active file / sheet<select className="select" value={table.id} onChange={e=>setActive(e.target.value)}>{visibleTables.map(t=><option key={t.id} value={t.id}>{t.file} / {t.sheet} · {fmt(t.rows.length)} rows</option>)}</select></label>{table.notes.map((s,i)=><p className="tool-help" key={i}>{s}</p>)}</div>{kind==='cleaning'?<Cleaning key={table.id} table={table}/>:<PdfTool key={table.id} table={table}/>}</>:<div className="empty tool-empty"><div className="tool-empty-icon">{kind==='cleaning'?'▦':'▤'}</div><h2>{kind==='cleaning'?'Your cleaning workspace is ready':'Your PDF workspace is ready'}</h2><p>{kind==='cleaning'?'Import a spreadsheet to review cleaning rules, duplicates, missing cells and export the cleaned result.':'Import a spreadsheet to select columns, filter rows, preview and download a professional PDF.'}</p></div>}</section>;
 }
