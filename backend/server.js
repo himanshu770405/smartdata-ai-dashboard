@@ -41,7 +41,12 @@ app.use(express.json({limit:"25mb"}));
 app.use(rateLimit({windowMs:60000,limit:30,skip:req=>req.path.startsWith("/api/jobs/"),standardHeaders:"draft-7",legacyHeaders:false}));
 // Test credit ledger is fail-closed and rejects production project credentials.
 app.use("/api/billing",billingRouter());
-app.use("/api/bulk-pdf",bulkPdfRouter());
+// Bulk conversion and analytics share the one heavy-job slot on the free server.
+app.use("/api/bulk-pdf",bulkPdfRouter({reserve:()=>{
+ if(activeJobs||process.memoryUsage.rss()>160*1024**2)return null;
+ activeJobs++;let released=false;
+ return ()=>{if(!released){released=true;activeJobs=Math.max(0,activeJobs-1);}};
+}}));
 const upload=multer({storage:multer.diskStorage({destination:tmpdir(),filename(_req,_file,cb){cb(null,"smartdata-upload-"+randomUUID());}}),limits:{fileSize:MAX_UPLOAD_BYTES,files:MAX_FILES,fields:2,fieldSize:1024}});
 let activeJobs=0;
 async function bridge(body){

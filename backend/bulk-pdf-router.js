@@ -12,7 +12,7 @@ const TTL=30*60_000,MAX_MS=45*60_000,MAX_UPLOAD=100*1024**2;
 const enabled=()=>process.env.BULK_PDF_ENABLED==='true';
 const safeTitle=(filename)=>filename.replace(/\.[^.]+$/,'').replace(/[^a-zA-Z0-9 ._-]/g,'_').slice(0,80)||'Full data report';
 function same(a,b){const x=Buffer.from(String(a||'')),y=Buffer.from(b);return x.length===y.length&&timingSafeEqual(x,y);}
-export function bulkPdfRouter(){
+export function bulkPdfRouter({reserve=()=>()=>{}}={}){
  const router=express.Router();let current=null;
  const clean=async j=>{clearTimeout(j.timer);await rm(j.dir,{recursive:true,force:true}).catch(()=>{});if(current===j)current=null;};
  const expire=j=>{clearTimeout(j.timer);j.timer=setTimeout(()=>{if(j.downloads){expire(j);return;}void clean(j);},TTL);j.timer.unref?.();};
@@ -21,6 +21,7 @@ export function bulkPdfRouter(){
  router.post('/jobs',rateLimit({windowMs:60_000,limit:2}),async(req,res)=>{
   if(!enabled())return res.status(503).json({error:'Large PDF processing is not enabled on this server yet.'});
   if(current)return res.status(409).json({error:'The large PDF worker is occupied. Wait for the active job to finish or expire.'});
+  const release=reserve();if(!release)return res.status(503).json({error:'Server is processing another job or is low on memory. Retry shortly.'});
   const j={id:randomBytes(16).toString('hex'),token:randomBytes(32).toString('hex'),status:'uploading',stage:'Uploading',rows:0,downloads:0};current=j;
   try{
    j.dir=await mkdtemp(join(tmpdir(),'smartdata-pdf-'));
@@ -34,9 +35,9 @@ export function bulkPdfRouter(){
    j.timer=setTimeout(()=>{j.error='Processing exceeded 45 minutes. Split the source and retry.';child.kill('SIGKILL');},MAX_MS);j.timer.unref?.();
    child.on('message',m=>{if(m.type==='progress'){j.stage=m.stage;j.rows=m.rows;j.pages=m.pages||0;j.totalRows=m.totalRows||null;}else if(m.type==='complete'){j.result=m.result;}else if(m.type==='error'){j.error=m.message;}});
    child.on('error',()=>{j.error='The PDF worker could not start.';});
-   child.once('exit',async(code)=>{clearTimeout(j.timer);j.child=null;await rm(req.file.path,{force:true}).catch(()=>{});if(code===0&&j.result&&!j.cancelled){j.status='complete';j.stage='PDF ready';j.rows=j.result.rows;j.totalRows=j.result.rows;j.pages=j.result.pages;}else{j.status=j.cancelled?'cancelled':'failed';j.stage=j.cancelled?'Cancelled':'Processing failed';j.error=j.error||'The PDF worker stopped before completion. No partial report was published.';await rm(j.output,{force:true}).catch(()=>{});}expire(j);});
+   child.once('close',async(code)=>{clearTimeout(j.timer);release();j.child=null;await rm(req.file.path,{force:true}).catch(()=>{});if(code===0&&j.result&&!j.cancelled){j.status='complete';j.stage='PDF ready';j.rows=j.result.rows;j.totalRows=j.result.rows;j.pages=j.result.pages;}else{j.status=j.cancelled?'cancelled':'failed';j.stage=j.cancelled?'Cancelled':'Processing failed';j.error=j.error||'The PDF worker stopped before completion. No partial report was published.';await rm(j.output,{force:true}).catch(()=>{});}expire(j);});
    res.status(202).json({...publicState(j),token:j.token});
-  }catch(e){if(j.dir)await clean(j);else if(current===j)current=null;if(!res.headersSent)res.status(400).json({error:e instanceof multer.MulterError?'File exceeds the upload limit or is not a single CSV/TSV file.':/^(Insufficient temporary disk|Upload interrupted|Select one CSV|For the server-assisted)/.test(e.message||'')?String(e.message).slice(0,240):'The upload could not be accepted. Retry when the server is available.'});}
+  }catch(e){release();if(j.dir)await clean(j);else if(current===j)current=null;if(!res.headersSent)res.status(400).json({error:e instanceof multer.MulterError?'File exceeds the upload limit or is not a single CSV/TSV file.':/^(Insufficient temporary disk|Upload interrupted|Select one CSV|For the server-assisted)/.test(e.message||'')?String(e.message).slice(0,240):'The upload could not be accepted. Retry when the server is available.'});}
  });
  function auth(req,res,next){const j=current;if(!j||j.id!==req.params.id||!same(req.get('X-SmartData-Job-Token')||req.body?.token,j.token))return res.status(404).json({error:'Job not found or expired.'});req.pdfJob=j;next();}
  router.get('/jobs/:id',auth,(req,res)=>res.json(publicState(req.pdfJob)));

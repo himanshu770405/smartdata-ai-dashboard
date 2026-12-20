@@ -59,3 +59,6 @@ BULK_WIDE_STRESS=1 node --max-old-space-size=256 test/bulk-pdf.test.mjs
 ```
 
 Independent text extraction with PyMuPDF verified every sequential ID, without omissions or duplicated IDs, in the 1,000,000-row PDF across all 21,277 pages. A separate 100,000-row × 11-column synthetic inventory generated 3,226 pages, 16,699,079 bytes in 44.354 s (227 MiB RSS at completion); independent extraction verified every ID in that PDF as well. For reproducible extraction, run the stress tests with `KEEP_BULK_TEST=1` and then `python backend/test/verify-bulk-pdf.py <printed PDF path> 1000000 ID` (or `100000 PRD` for the wide run).
+
+### Production safety gate
+Bulk conversion and analytics now share a single heavy-job slot, with a 160 MiB parent RSS admission threshold and 300 MiB worker RSS guard at progress checkpoints. These guards reduce pressure on the existing 512 MB free instance; they do not guarantee throughput or preempt every sudden memory spike. A busy server rejects new jobs without silently dropping rows.
