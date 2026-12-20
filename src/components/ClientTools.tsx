@@ -23,7 +23,7 @@ function Cleaning({table}:{table:SheetTable}){
 }
 function PdfTool({table}:{table:SheetTable}){
  const [query,setQuery]=useState(''),[filters,setFilters]=useState<RowFilter[]>([]),[sort,setSort]=useState(-1),[direction,setDirection]=useState<'asc'|'desc'>('asc');
- const [selected,setSelected]=useState(()=>table.headers.map((_,i)=>i)),[title,setTitle]=useState(()=>safeName(table.file)+' — '+table.sheet),[orientation,setOrientation]=useState<Orientation>(table.headers.length>6?'landscape':'portrait');
+ const [selected,setSelected]=useState(()=>table.headers.map((_,i)=>i)),[title,setTitle]=useState(()=>safeName(table.file)+' — '+table.sheet),[orientation,setOrientation]=useState<Orientation>('landscape');
  const [mode,setMode]=useState<ExportMode>('summary'),[includeSummary,setIncludeSummary]=useState(true),[start,setStart]=useState('1'),[end,setEnd]=useState(''),[status,setStatus]=useState(''),[confirmed,setConfirmed]=useState(false);
  const filtered=useMemo(()=>filterRows(table.rows,query,filters,sort,direction),[table,query,filters,sort,direction]);
  const columns=useMemo(()=>table.headers.map((_,i)=>i).filter(i=>selected.includes(i)),[table,selected]);
