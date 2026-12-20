@@ -1,15 +1,16 @@
 import React,{useContext,useState,useEffect} from 'react';
+import {scopedWorkspaceKey} from '../authPolicy';
 
-export const ClientContext=React.createContext({readOnly:false,temporary:false});
+export const ClientContext=React.createContext({readOnly:false,temporary:false,workspace:'current'});
 type Preset={name:string;options:Record<string,string>;mode:string};
 const memory=new Map<string,Preset[]>();
 const prefix='smartdata-v27-presets:';
 const read=(key:string,temporary:boolean):Preset[]=>{if(temporary)return memory.get(key)||[];try{const value=JSON.parse(localStorage.getItem(prefix+key)||'[]');return Array.isArray(value)?value.filter(x=>typeof x?.name==='string'&&x.options&&typeof x.mode==='string').slice(0,30):[];}catch{return [];}};
 export function clearAnalysisPresets(keys:string[]){for(const key of keys){memory.delete(key);try{localStorage.removeItem(prefix+key);}catch{}}}
 export function PresetControls({storageKey,options,mode,onApply,disabled=false}:{storageKey:string;options:Record<string,string>;mode:string;onApply:(p:Preset)=>void;disabled?:boolean}){
- const {readOnly,temporary}=useContext(ClientContext),[presets,setPresets]=useState(()=>read(storageKey,temporary)),[name,setName]=useState(''),[selected,setSelected]=useState(''),[msg,setMsg]=useState('');
- useEffect(()=>{setPresets(read(storageKey,temporary));setSelected('');setName('');setMsg('');},[storageKey,temporary]);
- const persist=(next:Preset[])=>{try{if(temporary)memory.set(storageKey,next);else localStorage.setItem(prefix+storageKey,JSON.stringify(next));setPresets(next);return true;}catch{setMsg('Browser storage is unavailable. Preset was not saved.');return false;}};
+ const {readOnly,temporary,workspace}=useContext(ClientContext),key=scopedWorkspaceKey(storageKey,workspace),[presets,setPresets]=useState(()=>read(key,temporary)),[name,setName]=useState(''),[selected,setSelected]=useState(''),[msg,setMsg]=useState('');
+ useEffect(()=>{setPresets(read(key,temporary));setSelected('');setName('');setMsg('');},[key,temporary]);
+ const persist=(next:Preset[])=>{try{if(temporary)memory.set(key,next);else localStorage.setItem(prefix+key,JSON.stringify(next));setPresets(next);return true;}catch{setMsg('Browser storage is unavailable. Preset was not saved.');return false;}};
  const save=()=>{const n=name.trim().slice(0,60);if(!n){setMsg('Enter a preset name.');return;}if(presets.some(p=>p.name.toLowerCase()===n.toLowerCase())){setMsg('Choose a different name or remove the existing preset.');return;}if(presets.length>=30){setMsg('Maximum 30 presets per report. Remove one first.');return;}if(persist([...presets,{name:n,options:{...options},mode}])){setSelected(n);setName('');setMsg('Preset saved.');}};
  return <div className="preset-box"><div className="paneltitle"><div><b>Saved analysis presets</b><small>{temporary?'Saved in this demo session only.':'Saved in this browser for this report.'}</small></div></div><div className="preset-controls"><label>Saved preset<select aria-label="Saved analysis preset" className="select" value={selected} onChange={e=>setSelected(e.target.value)}><option value="">Select preset</option>{presets.map(p=><option key={p.name} value={p.name}>{p.name}</option>)}</select></label><button className="btn primary" disabled={disabled||!selected} onClick={()=>{const p=presets.find(p=>p.name===selected);if(p){onApply(p);setMsg('Applying saved preset…');}}}>Apply preset</button>{!readOnly&&<><label>Preset name<input className="select" placeholder="e.g. Monthly sales" value={name} maxLength={60} onChange={e=>setName(e.target.value)}/></label><button className="btn" disabled={disabled} onClick={save}>Save preset</button><button className="btn" disabled={disabled||!selected} onClick={()=>{if(persist(presets.filter(p=>p.name!==selected))){setSelected('');setMsg('Preset removed.');}}}>Remove preset</button></>}</div>{msg&&<small role="status" className="muted">{msg}</small>}</div>;
 }

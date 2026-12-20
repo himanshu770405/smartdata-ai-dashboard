@@ -1,3 +1,3 @@
 // Product release series; the existing backend engine has its own version.
-export const RELEASE_VERSION='1.0.5';
+export const RELEASE_VERSION='1.0.6';
 export const SERVER_ENGINE_VERSION='2.8';
