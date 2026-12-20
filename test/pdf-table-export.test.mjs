@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {tableFromMatrix,parseDelimited,filterRows,makeCsv} from '../src/components/clientToolData.ts';
-import {preparePdfTable,pdfRange,pdfScope,parsePdfNumber,pdfCellKind,pdfColumnKind,pdfQuality,formatPdfMetric,planPrintLayout,printHtml} from '../src/components/pdfTableExport.ts';
+import {preparePdfTable,pdfRange,pdfScope,parsePdfNumber,pdfCellKind,pdfColumnKind,pdfDisplayValue,pdfQuality,formatPdfMetric,planPrintLayout,printHtml} from '../src/components/pdfTableExport.ts';
 const retailHeaders=['Product ID','Product Name','Unit Cost','','Stock Quantity','Reorder Point','Stock Status','pincode'];
 const retailRows=Array.from({length:21},(_,i)=>['PRD-'+(1029+i),'Retail item '+(i+1),'$11.88','',String(20+i),'10',i%2?'In Stock':'Reorder','']);
 const retailInput=()=>tableFromMatrix([retailHeaders,...retailRows,['',' ','','','','','',''],['','','','','','','','']], '01 Retail Inventory.xlsx','Retail Inventory','retail');
@@ -150,9 +150,62 @@ test('semantic numeric columns align blank cells; inferred measures and names us
  assert.deepEqual(headers.map((h,i)=>pdfColumnKind(h,rows,i)),['number','number','text','text','text','status']);
  const html=printHtml('Inventory','fixture',headers,rows,'Rows 1–3','landscape');
  assert.ok(html.includes('<th scope="col" class="number">Score</th>'));
- assert.ok(html.includes('<td class="fixed number" dir="ltr"></td>'));
+ assert.ok(html.includes('<td class="fixed number" dir="ltr"><span class="missing-marker"'));
  assert.ok(html.includes('<td class="fixed number" dir="ltr">N/A</td>'));
- assert.ok(html.includes('<td>0007</td>'));assert.ok(html.includes('<td class="status"></td>'));
+ assert.ok(html.includes('<td>0007</td>'));assert.ok(html.includes('<td class="status"><span class="missing-marker"'));
  const ui=readFileSync(new URL('../src/components/ClientTools.tsx',import.meta.url),'utf8');
  assert.match(ui,/useState<Orientation>\('landscape'\)/);
+});
+
+test('display-only dollar normalization preserves exact digits, signs and other currencies',()=>{
+ for(const [raw,display] of [['12.71 $','$12.71'],['10.27$','$10.27'],['$12.71','$12.71'],['$12','$12.00'],['$12.7','$12.70'],['12.71235 $','$12.71235'],['$1,234.50','$1,234.50'],['(12.71 $)','-$12.71'],['$-10.27','-$10.27'],['+10.27 $','+$10.27'],['0 $','$0.00'],['.50 $','$0.50'],['10.27 USD','US$10.27'],['10.27 CA$','CA$10.27'],['12.71 ₹','12.71 ₹'],['12.71','12.71'],['N/A','N/A']]){
+  assert.equal(pdfDisplayValue('Unit Cost',raw,'number'),display,raw);
+ }
+ assert.equal(pdfDisplayValue('Product ID','PRD-1052','id'),'PRD-1052');
+ assert.equal(pdfDisplayValue('Product Name','12.71 $','text'),'12.71 $');
+ assert.equal(pdfDisplayValue('Units Sold','0','number'),'0');
+ assert.equal(pdfDisplayValue('Units Sold','  ','number'),'—');
+});
+test('1,000-row inventory scope, missing counts, currency placement and category wrapping are preserved',()=>{
+ const headers=['Product ID','Product Name','Category','Supplier Name','Unit Cost','Retail Price','Opening Stock','Units Sold','Closing Stock','Reorder Point','Stock Status'];
+ const rows=Array.from({length:1000},(_,i)=>['PRD-'+(1001+i),'Inventory item '+(i+1),i===7?'Home & Garden\nTools':i===10?'':'Household', 'Example Supplier',i%2?'12.71 $':'$12.71',i%2?'10.27 $':'$10.27','125',i===51?'   ':i===0?'0':'45','80','20','In Stock']);
+ const original=JSON.stringify(rows),before=pdfQuality(headers,rows),range=pdfRange(1000,11,'full','1','');
+ assert.equal(range.valid,true);assert.equal(range.count,1000);assert.equal(before.rowCount,1000);assert.equal(before.missingCells,2);
+ assert.equal(before.columns[2].missing,1);assert.equal(before.columns[2].missingPct,0.1);
+ assert.equal(before.columns[7].missing,1);assert.equal(before.columns[7].missingPct,0.1);
+ assert.equal(before.kpis.find(k=>k.header==='Units Sold').count,999);
+ assert.equal(before.kpis.find(k=>k.header==='Unit Cost').average,12.71);
+ const layout=planPrintLayout(headers,rows,'landscape');
+ assert.equal(layout.bands.length,1);assert.equal(layout.bands[0].columns.length,11);
+ const html=printHtml('01 Retail Inventory — Retail Inventory','01 Retail Inventory.xlsx',headers,rows,pdfScope(1,1000,1000,1000,11),'landscape',{summary:before,sourceRows:1000,firstRow:1,layout});
+ assert.equal(JSON.stringify(rows),original);assert.deepEqual(pdfQuality(headers,rows),before);
+ assert.match(html,/Rows 1–1,000 of 1,000 matching rows · 1,000 source rows · 11 selected columns/);
+ assert.match(html,/1,000 matching rows, out of 1,000 source rows; 1,000 raw rows printed/);
+ assert.equal((html.match(/<tr>/g)||[]).length,1001);
+ assert.equal((html.match(/class="missing-marker"/g)||[]).length,2);
+ assert.match(html,/2 missing cell\(s\) in the printed rows/);
+ const printedRows=html.match(/<tbody>([\s\S]*?)<\/tbody>/)[1];
+ assert.ok(!/<td[^>]*>\s*<\/td>/.test(printedRows));
+ assert.match(printedRows,/PRD-1008<\/td><td>Inventory item 8<\/td><td class="category-text">Home &amp; Garden Tools<\/td>/);
+ assert.match(printedRows,/PRD-1011<\/td><td>Inventory item 11<\/td><td class="category-text"><span class="missing-marker"/);
+ const row1052=printedRows.split('</tr>').find(s=>s.includes('PRD-1052'));
+ assert.match(row1052,/class="fixed number" dir="ltr"><span class="missing-marker"/);
+ assert.ok(!printedRows.includes('12.71 $'));assert.ok(!printedRows.includes('10.27 $'));
+ assert.ok(printedRows.includes('>$12.71</td>'));assert.ok(printedRows.includes('>$10.27</td>'));assert.ok(printedRows.includes('>0</td>'));
+ assert.match(html,/body\{font:10pt Arial,system-ui,sans-serif;color:#111827/);
+ assert.match(html,/color:#111827;background:#fff/);
+ assert.match(html,/border:0.65pt solid #9ca3af/);
+ assert.match(html,/tbody tr:nth-child\(even\)\{background:#f5f6f8\}/);
+ assert.match(html,/\.data-table td.category-text\{white-space:normal;overflow-wrap:anywhere;word-break:normal;hyphens:none;line-height:1.4;text-align:left;vertical-align:middle\}/);
+ assert.match(html,/thead\{display:table-header-group\}/);
+ assert.match(html,/tr\{break-inside:avoid;page-break-inside:avoid\}/);
+ assert.match(html,/default-src 'none'/);
+ assert.equal(makeCsv(headers,rows).includes('"12.71 $"'),true);
+});
+test('missing marker count reflects the printed slice rather than changing executive summary totals',()=>{
+ const headers=['Category','Units Sold'],rows=[['','0'],['Food',''],['Tools','50']];
+ const q=pdfQuality(headers,rows),html=printHtml('Sample','fixture',headers,rows.slice(0,1),'Rows 1–1 of 3','landscape',{summary:q,sourceRows:3});
+ assert.equal(q.missingCells,2);assert.match(html,/3 matching rows, out of 3 source rows; 1 raw rows printed/);
+ assert.match(html,/1 missing cell\(s\) in the printed rows/);
+ assert.equal((html.match(/class="missing-marker"/g)||[]).length,1);
 });

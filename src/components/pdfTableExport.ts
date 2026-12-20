@@ -80,6 +80,30 @@ export function pdfColumnKind(header:string,rows:string[][],index:number):PdfCol
  for(const row of rows){const value=row[index]??'';if(blank(value))continue;any=true;if(!numericText(value))return 'text';}
  return any?'number':'text';
 }
+// Display formatting only: leave the parsed source, filtered rows, CSV and
+// KPI inputs unchanged. A missing marker uses the exact same predicate as
+// the quality report. Do not invent currency for unmarked numeric values.
+const dollarUnits:Record<string,string>={'$':'$','US$':'US$','CA$':'CA$','A$':'A$','HK$':'HK$','USD':'US$','CAD':'CA$','AUD':'A$'};
+const categoryText=(header:string,kind:PdfColumnKind)=>kind==='text'&&/\bcategory\b/.test(words(header));
+export function pdfDisplayValue(header:string,raw:string,kind:PdfColumnKind):string{
+ if(blank(raw))return '—';
+ if(kind==='number'){
+  const parsed=parsePdfNumber(raw),symbol=parsed&&dollarUnits[parsed.unit];
+  if(symbol){
+   // Retain the original exact digits, including any extra decimal precision
+   // and grouping. Never round raw cell values via floating-point conversion.
+   const magnitude=raw.match(/(?:\d[\d,]*(?:\.\d+)?|\.\d+)/)?.[0];
+   if(magnitude){
+    const [whole,fraction='']=magnitude.split('.');
+    const sign=raw.trim().startsWith('(')||raw.includes('-')?'-':raw.includes('+')?'+':'';
+    return sign+symbol+(whole||'0')+'.'+fraction.padEnd(2,'0');
+   }
+  }
+ }
+ // Category labels are visually normalized to continuous text so embedded
+ // line breaks cannot introduce unexpected whitespace, but source stays intact.
+ return categoryText(header,kind)?raw.replace(/\s+/g,' ').trim():raw;
+}
 type QualityColumn={header:string;missing:number;missingPct:number|null;empty:boolean;hints:string[]};
 type Kpi={header:string;count:number;average:number;min:number;max:number;unit:string};
 export type QualitySummary={rowCount:number;columns:QualityColumn[];kpis:Kpi[];missingCells:number;emptyColumns:number;inconsistentColumns:number};
@@ -161,7 +185,7 @@ export function planPrintLayout(headers:string[],rows:string[][],requested:Orien
   let min=Math.max(fixed?42:kind==='status'?50:55,Math.min(76,longestHeaderWord));
   let pref=Math.max(min,Math.min(fixed?85:kind==='status'?75:100,tokenWidth(h)));
   for(const row of rows){
-   const value=row[i]??'';if(blank(value))continue;
+   const value=pdfDisplayValue(h,row[i]??'',kind);
    if(fixed)min=Math.max(min,tokenWidth(value));else pref=Math.max(pref,Math.min(kind==='status'?75:100,tokenWidth(value)));
   }
   if(min>content)throw Error('An ID, date or numeric value in '+h+' is too wide for an A4 page. Use CSV or remove this column from the PDF.');
@@ -197,7 +221,7 @@ export function planPrintLayout(headers:string[],rows:string[][],requested:Orien
   const available=content*band.widths[pos+(rowIndex?1:0)]/100-14;
   const lineBudget=orientation==='landscape'?35:55;
   for(const row of rows){
-   const value=row[i]??'';
+   const value=pdfDisplayValue(headers[i],row[i]??'',columnKinds[i]);
    const lines=value.split(/\r?\n/).reduce((n,line)=>n+Math.max(1,Math.ceil((tokenWidth(line)-16)/available)),0);
    if(lines>lineBudget)throw Error('A long text value in '+headers[i]+' may exceed one A4 page. Export CSV or exclude this column from the PDF.');
   }
@@ -215,19 +239,23 @@ function summaryHtml(summary:QualitySummary,sourceRows:number,printed:number){
 export function printHtml(title:string,source:string,headers:string[],rows:string[][],scope:string,orientation:Orientation,options:PrintOptions={}){
  const layout=options.layout??planPrintLayout(headers,rows,orientation);
  const rowStart=options.firstRow??1;
+ const printedMissing=rows.reduce((n,r)=>n+headers.reduce((m,_,i)=>m+Number(blank(r[i])),0),0);
+ const legend='<p class="missing-legend"><b>—</b> = missing source value (blank or whitespace). '+fmt.format(printedMissing)+' missing cell(s) in the printed rows. No values have been filled.</p>';
  const bands=layout.bands.map((band,index)=>{
   const heading=layout.bands.length>1?'<h2 class="band-title">Column group '+(index+1)+' of '+layout.bands.length+' · same '+fmt.format(rows.length)+' rows</h2><p>Use the matching row number to compare column groups. All selected columns are included.</p>':'<h2 class="band-title">Data table</h2>';
   const cols='<colgroup>'+band.widths.map(w=>'<col style="width:'+w.toFixed(5)+'%">').join('')+'</colgroup>';
   const head='<thead><tr>'+(band.rowIndex?'<th scope="col" class="number">Row #</th>':'')+band.columns.map(i=>{const kind=layout.columnKinds[i];return '<th scope="col"'+(kind==='text'?'':' class="'+kind+'"')+'>'+escape(headers[i])+'</th>';}).join('')+'</tr></thead>';
   const body='<tbody>'+rows.map((row,j)=>'<tr>'+(band.rowIndex?'<td class="fixed number" dir="ltr">'+fmt.format(rowStart+j)+'</td>':'')+band.columns.map(i=>{
-   const value=row[i]??'',kind=layout.columnKinds[i];
-   return '<td'+(kind==='text'?'':fixedKind(kind)?' class="fixed '+kind+'" dir="ltr"':' class="status"')+'>'+escape(value)+'</td>';
+   const raw=row[i]??'',kind=layout.columnKinds[i],value=pdfDisplayValue(headers[i],raw,kind);
+   const classes=kind==='text'?(categoryText(headers[i],kind)?'category-text':''):fixedKind(kind)?'fixed '+kind:'status';
+   const attrs=(classes?' class="'+classes+'"':'')+(fixedKind(kind)?' dir="ltr"':'');
+   return '<td'+attrs+'>'+(blank(raw)?'<span class="missing-marker" aria-label="Missing source value" title="Missing source value">—</span>':escape(value))+'</td>';
   }).join('')+'</tr>').join('')+'</tbody>';
   return '<section class="table-band'+(index?' next-band':'')+'">'+heading+'<table class="data-table">'+cols+head+body+'</table></section>';
  }).join('');
  return '<!doctype html><html lang="en" dir="ltr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'"><title>'+escape(title)+'</title><style>'+
- '@page{size:A4 '+layout.orientation+';margin:12mm}*{box-sizing:border-box}html{direction:ltr}body{font:10pt Arial,system-ui,sans-serif;color:#182230;background:#fff;margin:18px;line-height:1.35}h1{font-size:18pt;margin:0 0 4pt;overflow-wrap:anywhere}h2{font-size:12pt;margin:8pt 0 5pt}h3{font-size:10pt;margin:8pt 0 4pt}p{margin:0 0 8pt;color:#475569;font-size:9pt;overflow-wrap:anywhere}header p{margin:0 0 4pt}table{table-layout:fixed;width:100%;border-collapse:collapse;direction:ltr}thead{display:table-header-group}tr{break-inside:avoid;page-break-inside:avoid}th,td{border:0.65pt solid #ccd5e2;padding:6px 8px;text-align:left;vertical-align:middle;overflow-wrap:anywhere;white-space:pre-wrap;word-break:normal;min-width:0;font-size:9pt}th{background:#e8e9f5;color:#212c43;font-weight:700;break-after:avoid}.fixed{white-space:nowrap;direction:ltr;unicode-bidi:isolate;overflow-wrap:normal;word-break:normal;font:8.5pt/1.45 "Courier New",monospace;font-variant-numeric:tabular-nums}.data-table th.number,.data-table td.number,.data-table th.id,.data-table td.id,.data-table th.status,.data-table td.status{text-align:center}tbody tr:nth-child(even){background:#f6f8fb}.summary-stats,.metric-grid,.quality-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5pt;margin:0 0 8pt}.summary-stats>div,.metric-grid>div,.quality-grid>div{padding:6pt;border:0.65pt solid #d6ddeb;border-radius:4pt;break-inside:avoid;page-break-inside:avoid;overflow-wrap:anywhere}.summary-stats{grid-template-columns:repeat(5,minmax(0,1fr))}.summary-stats small,.metric-grid small{display:block;font-size:8pt;color:#49576c}.summary-stats strong,.metric-grid strong{display:block;font-size:12pt;margin:2pt 0;font-variant-numeric:tabular-nums}.quality-grid{grid-template-columns:repeat(2,minmax(0,1fr));font-size:8.5pt}.quality-grid span{color:#475569}.quality-grid ul{margin:3pt 0 0;padding-left:12pt}.quality-note{background:#f1f4f8;padding:6pt}.band-title{break-after:avoid;page-break-after:avoid}'+
- '@media print{body{margin:0}th,tbody tr:nth-child(even),.quality-note{print-color-adjust:exact;-webkit-print-color-adjust:exact}.next-band{break-before:page;page-break-before:always}}'+
+ '@page{size:A4 '+layout.orientation+';margin:12mm}*{box-sizing:border-box}html{direction:ltr}body{font:10pt Arial,system-ui,sans-serif;color:#111827;background:#fff;margin:18px;line-height:1.35}h1{font-size:18pt;margin:0 0 4pt;overflow-wrap:anywhere}h2{font-size:12pt;margin:8pt 0 5pt}h3{font-size:10pt;margin:8pt 0 4pt}p{margin:0 0 8pt;color:#111827;font-size:9pt;overflow-wrap:anywhere}header p{margin:0 0 4pt}table{table-layout:fixed;width:100%;border-collapse:collapse;direction:ltr}thead{display:table-header-group}tr{break-inside:avoid;page-break-inside:avoid}th,td{border:0.65pt solid #9ca3af;padding:6px 8px;text-align:left;vertical-align:middle;overflow-wrap:anywhere;white-space:pre-wrap;word-break:normal;min-width:0;font-size:9pt}th{background:#e5e7eb;color:#111827;font-weight:700;break-after:avoid}.fixed{white-space:nowrap;direction:ltr;unicode-bidi:isolate;overflow-wrap:normal;word-break:normal;font:8.5pt/1.45 "Courier New",monospace;font-variant-numeric:tabular-nums}.data-table th.number,.data-table td.number,.data-table th.id,.data-table td.id,.data-table th.status,.data-table td.status{text-align:center}tbody tr:nth-child(even){background:#f5f6f8}.data-table td{line-height:1.4;color:#111827}.data-table td.category-text{white-space:normal;overflow-wrap:anywhere;word-break:normal;hyphens:none;line-height:1.4;text-align:left;vertical-align:middle}.missing-marker{font-family:Arial,system-ui,sans-serif;font-weight:700;color:#111827;white-space:nowrap}.missing-legend{color:#111827;font-size:9pt;margin:4pt 0 6pt}.summary-stats,.metric-grid,.quality-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5pt;margin:0 0 8pt}.summary-stats>div,.metric-grid>div,.quality-grid>div{padding:6pt;border:0.65pt solid #d6ddeb;border-radius:4pt;break-inside:avoid;page-break-inside:avoid;overflow-wrap:anywhere}.summary-stats{grid-template-columns:repeat(5,minmax(0,1fr))}.summary-stats small,.metric-grid small{display:block;font-size:8pt;color:#111827}.summary-stats strong,.metric-grid strong{display:block;font-size:12pt;margin:2pt 0;font-variant-numeric:tabular-nums}.quality-grid{grid-template-columns:repeat(2,minmax(0,1fr));font-size:8.5pt}.quality-grid span{color:#111827}.quality-grid ul{margin:3pt 0 0;padding-left:12pt}.quality-note{background:#f1f4f8;padding:6pt}.band-title{break-after:avoid;page-break-after:avoid}'+
+ '@media print{body{margin:0;color:#111827}th,tbody tr:nth-child(even),.quality-note{print-color-adjust:exact;-webkit-print-color-adjust:exact}.next-band{break-before:page;page-break-before:always}}'+
  '</style></head><body><header><h1>'+escape(title)+'</h1><p>'+escape(source)+'</p><p>'+escape(scope)+'</p></header>'+
- (options.summary?summaryHtml(options.summary,options.sourceRows??options.summary.rowCount,rows.length):'')+bands+'</body></html>';
+ (options.summary?summaryHtml(options.summary,options.sourceRows??options.summary.rowCount,rows.length):'')+legend+bands+'</body></html>';
 }
