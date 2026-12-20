@@ -1,4 +1,5 @@
 import express from "express";
+import {billingRouter} from "./billing/router.js";
 import cors from "cors";
 import helmet from "helmet";
 import multer from "multer";
@@ -34,9 +35,11 @@ app.set("trust proxy",1);
 app.use(helmet({crossOriginResourcePolicy:{policy:"cross-origin"}}));
 app.disable("x-powered-by");
 app.use((req,res,next)=>{if(req.path.startsWith("/api/")){res.set("Cache-Control","no-store");const origin=req.get("Origin");if(origin&&!FRONTEND_ORIGINS.has(origin))return res.status(403).json({error:"Origin not allowed. Contact the workspace administrator."});}next();});
-app.use(cors({origin(origin,cb){cb(null,!origin||FRONTEND_ORIGINS.has(origin));},methods:["GET","POST","OPTIONS"],allowedHeaders:["Content-Type","X-SmartData-Job-Token"]}));
+app.use(cors({origin(origin,cb){cb(null,!origin||FRONTEND_ORIGINS.has(origin));},methods:["GET","POST","OPTIONS"],allowedHeaders:["Content-Type","X-SmartData-Job-Token","Authorization"]}));
 app.use(express.json({limit:"25mb"}));
 app.use(rateLimit({windowMs:60000,limit:30,skip:req=>req.path.startsWith("/api/jobs/"),standardHeaders:"draft-7",legacyHeaders:false}));
+// Test credit ledger is fail-closed and rejects production project credentials.
+app.use("/api/billing",billingRouter());
 const upload=multer({storage:multer.diskStorage({destination:tmpdir(),filename(_req,_file,cb){cb(null,"smartdata-upload-"+randomUUID());}}),limits:{fileSize:MAX_UPLOAD_BYTES,files:MAX_FILES,fields:2,fieldSize:1024}});
 let activeJobs=0;
 async function bridge(body){

@@ -1,0 +1,11 @@
+{
+  "tierNames": ["Basic", "Advanced", "Pro"],
+  "usesPerService": 2,
+  "services": {
+    "pdf": {"title": "Excel / CSV to PDF", "prices": [323,599,999], "files": [3,10,25], "pages": [100,500,1000]},
+    "cleaning": {"title": "Data Cleaning", "prices": [323,649,1199], "files": [3,10,25], "rows": [5000,25000,100000]},
+    "analytics": {"title": "Data Analysis Dashboard", "prices": [323,799,1499], "files": [3,10,25], "rows": [5000,25000,100000], "charts": [5,15,30]}
+  },
+  "comboPrices": [799,1599,2799],
+  "demo": {"uses":1,"files":1,"rows":100,"charts":3,"pages":5}
+}

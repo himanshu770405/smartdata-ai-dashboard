@@ -8,6 +8,7 @@ const icons:Record<string,string[]>={
  'Data relationships':['M4 12h6','M14 12h6','M12 12v7','M3 9h3v6H3z','M18 9h3v6h-3z','M10 17h4v4h-4z','M10 10h4v4h-4z'],
  'Data quality':['M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6z','m8 12 3 3 5-5'],
  'Advanced Report':['M5 3h10l4 4v14H5z','M9 11h6','M9 15h6','M15 3v5h4'],
+ 'Plans & pricing':['M3 4h9l9 9-9 9-9-9z','M7 8h.01'],
  'Data Cleaning':['m3 15 10-10 6 6-10 10H3z','m7 11 6 6','M5 21h15'],
  'Excel / CSV to PDF':['M5 3h10l4 4v14H5z','M15 3v5h4','M8 12h8','M8 16h8'],
  arrow:['M4 12h15','m13 6 6 6-6 6'],upload:['M12 16V4','m7 9 5-5 5 5','M4 16v4h16v-4'],
