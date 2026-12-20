@@ -70,7 +70,7 @@ test('clean titles, technical inventory, conditional tabs and SVG axes survive b
 test('CSP, JSON escaping, release, original data and constant/single-point charts remain intact',()=>{
  const data=fixture([row('</script><img src=x onerror=alert(1)>','9/5/2012')]);data.tables[0].analytics.trend={labels:['2012-09-05'],values:[1.5]};
  const before=JSON.stringify(data),r=render(data);
- assert.equal(JSON.stringify(data),before);assert.match(r.html,/connect-src 'none'/);assert.match(r.html,/default-src 'none'/);assert.match(r.html,/data-release="1\.0\.2"/);
+ assert.equal(JSON.stringify(data),before);assert.match(r.html,/connect-src 'none'/);assert.match(r.html,/default-src 'none'/);assert.match(r.html,/data-release="1\.0\.3"/);
  assert.equal((r.html.match(/<script\b/g)||[]).length,2);assert.doesNotMatch(r.html,/<img src=x/);
  assert.equal(r.dataRows()[0][0],'</script><img src=x onerror=alert(1)>');assert.ok(r.main.querySelectorAll('svg')[0].querySelectorAll('text').some(e=>e.textContent==='1.5'));
 });
@@ -116,3 +116,47 @@ test('missing or malformed report fields degrade gracefully, and no tab is blank
  const r=render(null);assert.match(r.main.textContent,/Report data is missing or incomplete/);
 });
 
+test('chart item and value-table selection stays within the chart and leaves all groups visible',()=>{
+ const data=fixture([row(1,'9/5/2012'),row(2,'9/6/2012')]);
+ data.tables[0].analytics.groups=[{column:'Region',labels:['Central America','Sub-Saharan Africa','Europe'],values:[1200000000,2000000000,800000000],aggregationLabel:'Sum',groupCount:3}];
+ const r=render(data);
+ const card=r.main.querySelectorAll('section').find(e=>e.children.some(c=>c.tagName==='h3'&&c.textContent.includes('by Region')));
+ const bars=card.querySelectorAll('div').filter(e=>e.className==='barrow');
+ const values=card.querySelectorAll('tr').slice(1);
+ assert.equal(bars.length,3);assert.equal(values.length,3);
+ const selected=()=>bars.filter(b=>b.attrs['aria-pressed']==='true');
+ const clear=card.querySelectorAll('button').find(b=>b.textContent==='Clear selection');
+ assert.equal(clear.disabled,true);
+ bars[1].onclick();
+ assert.equal(selected().length,1);assert.match(bars[1].attrs.class,/is-selected/);
+ assert.match(bars[0].attrs.class,/is-dimmed/);
+ assert.match(values[1].attrs.class,/is-selected/);
+ assert.match(card.textContent,/Selected:/);assert.equal(card.querySelectorAll('tr').length,4);
+ assert.equal(clear.disabled,false);
+ bars[1].onclick();assert.equal(selected().length,0);assert.equal(clear.disabled,true);
+ const listButton=values[0].querySelectorAll('button')[0];listButton.onclick();
+ assert.equal(bars[0].attrs['aria-pressed'],'true');
+ clear.onclick();assert.equal(selected().length,0);
+ assert.equal(r.dataRows().length,2,'chart selection must not filter explorer');
+ assert.match(r.html,/table\{width:max-content;min-width:100%;table-layout:auto;white-space:nowrap\}/);
+ assert.match(r.html,/grid-template-columns:minmax\(0,1fr\) max-content/);
+});
+test('donut, legend, line and range share accessible click/keyboard/reset behavior; print keeps visible lists',()=>{
+ const data=fixture([row(1,'9/5/2012')]);data.tables[0].mode='donut';
+ data.tables[0].analytics.groups=[{column:'Region',labels:['North','South'],values:[3200,1700],groupCount:2,aggregationLabel:'Sum'}];
+ data.advanced={source:'Sales',scope:'Test scope',kpis:[],trend:{title:'Trend',scope:'Test scope',labels:['Jan','Feb'],values:[100,200],mode:'line',aggregationLabel:'Sum',insight:'Test'},category:{title:'Category',scope:'Test scope',labels:['A','B'],values:[100,200],mode:'bar',aggregationLabel:'Sum',insight:'Test'},share:{title:'Share',scope:'Test scope',labels:['A','B'],values:[100,200],mode:'donut',aggregationLabel:'Sum',insight:'Test'},range:{metric:'Units',scope:'Test scope',min:0,mean:3,max:10,insight:'Test'}};
+ const r=render(data),card=r.main.querySelectorAll('section').find(e=>e.children.some(c=>c.tagName==='h3'&&c.textContent.includes('by Region')));
+ const circles=card.querySelectorAll('circle').filter(e=>e.attrs.role==='button'),legend=card.querySelectorAll('div').filter(e=>e.className==='chart-hit legend-item');
+ assert.equal(circles.length,2);assert.equal(legend.length,2);
+ circles[0].onclick();assert.equal(legend[0].attrs['aria-pressed'],'true');
+ legend[1].onclick();assert.equal(circles[1].attrs['aria-pressed'],'true');assert.match(circles[0].attrs.class,/is-dimmed/);
+ let prevented=false;legend[1].onkeydown({key:' ',preventDefault(){prevented=true}});assert.ok(prevented);assert.equal(circles[1].attrs['aria-pressed'],'false');
+ const points=r.main.querySelectorAll('g').filter(e=>e.attrs.role==='button');assert.ok(points.length>=2);points[0].onclick();assert.match(points[0].attrs.class,/is-selected/);assert.match(points[1].attrs.class,/is-dimmed/);
+ r.click('Advanced Report');
+ const range=r.main.querySelectorAll('section').find(e=>e.children.some(c=>c.tagName==='h3'&&c.textContent==='Data spread / range'));
+ const markers=range.querySelectorAll('div').filter(e=>e.className==='range-select chart-mark');
+ assert.equal(markers.length,3);markers[1].onclick();assert.equal(markers[1].attrs['aria-pressed'],'true');assert.equal(range.querySelectorAll('tr').length,4);
+ const print=render(data,'static');assert.ok(print.main.textContent.includes('Chart values'));assert.ok(print.main.querySelectorAll('table').length>2);
+ assert.equal(print.main.querySelectorAll('button').some(b=>b.textContent==='Clear selection'),false);
+ assert.match(print.html,/connect-src 'none'/);
+});
