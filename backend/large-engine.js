@@ -538,6 +538,15 @@ async function resolveWorkspaceScope(c,session,options={}){
  const description=[...groups.values()].map(g=>g.baseLabel+" = "+g.values.join(" OR ")).join(" · AND · ");
  const graph=verifiedGraph(tables,links.filter(l=>!postal(l.ha)&&!postal(l.hb)),arr(session.compositeLinks));
  const {scopes,status,evidence}=await resolveWorkspaceRows(c,{tables,graph,seeds,qi,normalized});
+ // A verified subset is still partial when another requested filter cannot
+ // reach this table. Explicit postal cohorts are covered by their derived
+ // target seed (not an inferred identity path back to the geographic table).
+ for(const d of tables){
+  if(!scopes.has(d.id))continue;
+  const applied=new Set(evidence.get(d.id)?.applied||[]);
+  if(filters.some(f=>f.kind==="commerce"?!applied.has(orders?.id):!applied.has(f.tableId)&&!(f.postalTargetId&&applied.has(f.postalTargetId))))status.set(d.id,"partial");
+ }
+
  // Geography is a comparison by default, never an inferred identity join.
  // Explicit postal cohort roles above seed only the chosen dimension.
  const geoScopes=new Map();
@@ -590,7 +599,7 @@ async function workspaceReport(c,session,options){
    chart.selectable=rs.map(x=>String(x.label).length<=500);
   }
   const headers=d.headers.slice(0,12),preview=records?await query(c,"SELECT "+headers.map(h=>"left(cast("+qi(h)+" AS varchar),200) AS "+qi(h)).join(",")+" FROM "+view+" LIMIT 5"):[];
-  const insight=fnum(records)+" of "+fnum(d.fullRowCount)+" source rows"+(scope==="selected"||scope==="linked"?" match the selection.":scope==="geography"?" overlap selected postal prefixes (comparison only).":scope==="partial"?" match the verified subset; ambiguous paths excluded.":scope==="ambiguous"?" shown unfiltered: competing verified paths.":scope==="unlinked"?" shown unfiltered: no verified path.":" are available.")+(chart?.labels.length?" Highest displayed group: "+chart.labels[0]+" ("+fnum(chart.values[0])+").":"");
+  const insight=fnum(records)+" of "+fnum(d.fullRowCount)+" source rows"+(scope==="selected"||scope==="linked"?" match the selection.":scope==="geography"?" overlap selected postal prefixes (comparison only).":scope==="partial"?" match the verified subset; unavailable or ambiguous paths excluded.":scope==="ambiguous"?" shown unfiltered: competing verified paths.":scope==="unlinked"?" shown unfiltered: no verified path.":" are available.")+(chart?.labels.length?" Highest displayed group: "+chart.labels[0]+" ("+fnum(chart.values[0])+").":"");
   cards.push({id:d.id,name:d.name,records,totalRows:d.fullRowCount,value,metric,aggregationLabel,scope,dimension,dimensions:availableDimensions(d),chart,headers,preview,insight,filterCoverage:evidence.get(d.id),geoTargets:geoTargets(d),dateDimensions:availableDimensions(d).filter(h=>dimensionKind(d,h)==="date"),previewSelectable:headers.filter(h=>selectableDimension(d,h)&&dimensionKind(d,h)!=="date")});
  }
  let connected=null;
@@ -598,6 +607,8 @@ async function workspaceReport(c,session,options){
   const extra=orderScope(resolved);
   connected=await connectedReport(c,model,{trendGrain:trend,rankCount:limit===20?20:10},extra);
   connected.crossScope=filters.length?(extra?"cohort":"independent"):"all";
+  connected.workspaceFilters=filters;
+  if(resolved.orders)connected.scope.workspace=workspaceScopeFor(resolved,resolved.orders);
  }
  return {schemaVersion:26,filters,selection:filters.at(-1)||null,selectedEntity:filters.at(-1)||null,description,trendGrain:trend,rankCount:limit,cards,connected,compositeRelationships:arr(session.compositeLinks),linkedCount:cards.filter(t=>["selected","linked","partial"].includes(t.scope)).length,comparisonCount:cards.filter(t=>t.scope==="geography").length,unlinkedCount:cards.filter(t=>t.scope==="unlinked"||t.scope==="ambiguous").length};
 }
@@ -614,6 +625,7 @@ export async function queryLargeAnalytics(session,datasetId,options={}){
    const extra=orderScope(resolved),report=await connectedReport(db.c,session.model,options,extra);
    report.crossScope=resolved.filters.length?(extra?"cohort":"independent"):"all";
    report.workspaceFilters=resolved.filters;
+   if(resolved.orders)report.scope.workspace=workspaceScopeFor(resolved,resolved.orders);
    return report;
   }
   const d=session.tables.find(t=>t.id===datasetId);if(!d)throw Error("Dataset not found");
