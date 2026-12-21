@@ -1,3 +1,4 @@
+import {selectReportMeasures,reportDomain} from "./smart-report.js";
 import {MAX_WORKSPACE_FILTERS,verifiedGraph,resolveWorkspaceRows,discoverCompositeLinks} from "./cross-filter-engine.js";
 import { DuckDBInstance } from "@duckdb/node-api";
 import yauzl from "yauzl";
@@ -270,7 +271,9 @@ async function aggregate(c,d,options={},workspace=null,tables=[d],origins=null){
  const filter=where.length?" WHERE "+where.join(" AND "):"";
  const scoped=!!filter||!!workspace?.applied;
  const missingTerms=scoped?quality.map((f,i)=>",count(*) FILTER (WHERE "+qi(f.name)+" IS NULL) AS missing_"+i).join(""):"";
- const total=(await query(c,"SELECT count(*) n,"+expression+" AS total"+missingTerms+(isNumeric?",count("+value+") numeric_count,avg("+value+") mean,min("+value+") min_value,max("+value+") max_value,stddev_pop("+value+") stddev":"")+" FROM "+d.view+filter))[0];
+ const reportMeasures=selectReportMeasures(fieldTypes,metric);
+ const reportTerms=reportMeasures.map((m,i)=>{const v=numeric(qi(m.name));return ","+m.aggregation+"("+v+") AS report_value_"+i+",count("+v+") AS report_valid_"+i+",count(*) FILTER (WHERE "+v+"<0) AS report_negative_"+i;}).join("");
+ const total=(await query(c,"SELECT count(*) n,"+expression+" AS total"+missingTerms+reportTerms+(isNumeric?",count("+value+") numeric_count,avg("+value+") mean,min("+value+") min_value,max("+value+") max_value,stddev_pop("+value+") stddev":"")+" FROM "+d.view+filter))[0];
  const scalar=v=>v==null?null:number(v),records=number(total.n);
  const statistics=isNumeric?{count:number(total.numeric_count),mean:scalar(total.mean),min:scalar(total.min_value),max:scalar(total.max_value),stddev:scalar(total.stddev)}:null;
  const scope={filtered:scoped,records,totalRows:d.fullRowCount,filters,rankCount:limit,rankMode:mode==="ASC"?"bottom":"top",trendGrain,...(workspace?{workspace}: {})};
@@ -302,6 +305,21 @@ async function aggregate(c,d,options={},workspace=null,tables=[d],origins=null){
   const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+f+date+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 24");data.reverse();
   trend={labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel,filterTarget:target};
  }
+ // Additional metrics and rankings share this query's exact filtered view.
+ const reportMetrics=reportMeasures.map((m,i)=>({...m,value:scalar(total["report_value_"+i]),valid:number(total["report_valid_"+i]),negative:number(total["report_negative_"+i]),aggregationLabel:AGG_LABELS[m.aggregation]+" · "+m.name}));
+ const extraMeasure=reportMetrics.find(m=>m.name!==metric&&m.valid>0);
+ let comparisonTrend=null,oppositeRanking=null;
+ if(dateColumn&&extraMeasure){
+  const date=dateVal(qi(dateColumn),dateOrder),target=trend.filterTarget||null,v=numeric(qi(extraMeasure.name));
+  const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+extraMeasure.aggregation+"("+v+") val,count(*) OVER() group_count FROM "+d.view+filter+(filter?" AND ":" WHERE ")+date+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 24");data.reverse();
+  comparisonTrend={column:extraMeasure.name,labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel:extraMeasure.aggregationLabel,filterTarget:target};
+ }
+ if(ranking.column&&ranking.groupCount>1){
+  const column=ranking.column,origin=sourceFor(column),target=targetFor(column,trendGrain),groupLabel=origin?dimensionExpression(origin.source,origin.column,trendGrain,qi(column)):displayGroup(qi(column));
+  const data=await query(c,"SELECT "+groupLabel+" label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+filter+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+(mode==="ASC"?"DESC":"ASC")+",label LIMIT "+limit);
+  oppositeRanking={column,labels:data.map(x=>x.label==null?"(blank)":String(x.label)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel,filterTarget:target,selectable:data.map(x=>!!target&&x.label!=null&&String(x.label).length<=500),rankMode:mode==="ASC"?"top":"bottom"};
+ }
+ const smartReport={domain:reportDomain(fieldTypes),metrics:reportMetrics,comparisonTrend,oppositeRanking};
  const previewFilterTargets=Object.fromEntries(d.displayHeaders.flatMap(h=>{const origin=sourceFor(h);return origin&&dimensionKind(origin.source,origin.column)!=="date"?[[h,targetFor(h,"month")]]:[];}));
  const fnum=v=>number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
  const keyInsights=[fnum(records)+" clean records "+(scope.filtered?"match the applicable filters":"are in this dataset")+(scope.filtered?" out of "+fnum(d.fullRowCount)+".":".")];
@@ -317,7 +335,7 @@ async function aggregate(c,d,options={},workspace=null,tables=[d],origins=null){
  if(!records)keyInsights.push("No data falls within these filters. Clear or widen the selection to compare values.");
  const page=Math.max(0,Math.min(Math.max(0,Math.ceil(records/100)-1),Math.floor(Number(options.page)||0)));
  const preview=await query(c,"SELECT * FROM "+d.view+filter+" LIMIT 100 OFFSET "+page*100);
- return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,dateOrder,quality:scopedMissing.map(f=>({...f,present:records-f.missing})),previewFilterTargets,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,keyInsights,groups,ranking,trend,preview,page};
+ return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,dateOrder,quality:scopedMissing.map(f=>({...f,present:records-f.missing})),previewFilterTargets,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,keyInsights,groups,ranking,trend,preview,page,smartReport};
 }
 const field=(d,h)=>d?.headers.find(x=>safeKey(x)===h);
 const has=(d,...hs)=>hs.every(h=>field(d,h));
