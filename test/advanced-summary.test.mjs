@@ -40,3 +40,21 @@ test('bottom ranking does not claim an overall top category',()=>{
  const r=deriveAdvancedSummary('Sales',{...sample,scope:{...sample.scope,rankMode:'bottom'}},0,'All records');
  assert.match(r.kpis[4].note,/highest of bottom 2 shown groups/);
 });
+
+test('advanced chart filter provenance survives display formatting and dropped invalid values',()=>{
+ const target={tableId:'customers',column:'customer_city',period:'month'};
+ const labels=['são_paulo','bad value','0001','(blank)','x'.repeat(501)],values=[10,NaN,20,5,7];
+ const group={column:'city',labels,values,filterTarget:target,selectable:[true,true,true,false,true]};
+ const r=deriveAdvancedSummary('Sales',{...sample,groups:[group],trend:{...sample.trend,filterTarget:{tableId:'orders',column:'created_at',period:'week'}}},0,'Confirmed full data');
+ assert.deepEqual(r.category.labels,['são paulo','0001','Unspecified','x'.repeat(501)]);
+ assert.deepEqual(r.category.exactLabels,[labels[0],labels[2],labels[3],labels[4]]);
+ assert.deepEqual(r.category.selectable,[true,true,false,false]);
+ assert.deepEqual(r.category.filterTarget,target);assert.deepEqual(r.share.exactLabels,r.category.exactLabels);
+ assert.equal(r.trend.filterTarget.period,'week');assert.deepEqual(r.trend.exactLabels,sample.trend.labels);
+});
+test('synthetic numeric coverage and range do not invent filter targets',()=>{
+ const group={...sample.groups[0],filterTarget:{tableId:'sales',column:'region',period:'month'}};
+ const r=deriveAdvancedSummary('Sales',{...sample,aggregation:'avg',aggregationLabel:'Average',groups:[group]},0,'Scope');
+ assert.ok(r.category.filterTarget);assert.equal(r.share.filterTarget,undefined);assert.equal(r.share.exactLabels,undefined);
+ assert.equal(r.range.filterTarget,undefined);
+});
