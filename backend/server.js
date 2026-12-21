@@ -84,7 +84,7 @@ const fieldBase=(h       )=>semanticKey(h).replace(/ /g,'_');
 const labelFor=(column       ,fields         )=>fields.find(h=>h!==column&&semanticKey(h)===semanticKey(column)&&isLabelField(h)&&!isIdField(h))||column;
 const tableEntity=(d)=>{for(const part of d.name.split(' / ').reverse()){const t=tokens(part.replace(/\.(csv|xlsx?|xlsm|jsonl?|tsv|txt|ods|zip)\b/gi,' ')).map(x=>aliases[x]||x);const f=Array.from(new Set(t.filter(x=>['product','seller','customer','order','category','supplier','employee','store','region','department','transaction','user'].includes(x))));if(f.length===1)return f[0];if(f.length>1)return '';}return '';};
 const entityKey=(d        ,h       )=>semanticKey(h)||tableEntity(d);
-const joinCandidate=(a        ,b        ,left       ,right       )=>{const x=entityKey(a,left),y=entityKey(b,right);if(!x||x!==y)return false;if(isIdField(left)||isIdField(right))return isIdField(left)&&isIdField(right);return isLabelField(left)&&isLabelField(right);};
+const joinCandidate=(a        ,b        ,left       ,right       )=>{if(/(zip|postal)(?:_code)?(?:_prefix)?$/.test(safeField(left))&&/(zip|postal)(?:_code)?(?:_prefix)?$/.test(safeField(right)))return true;const x=entityKey(a,left),y=entityKey(b,right);if(!x||x!==y)return false;if(isIdField(left)||isIdField(right))return isIdField(left)&&isIdField(right);return isLabelField(left)&&isLabelField(right);};
 const keyValue=(v        )=>norm(v).normalize('NFKC');
 const makeIndex=(d        ,h       )=>{const index=new Map              ();for(const r of d.rows){const k=keyValue(r[h]);if(k){const list=index.get(k);if(list)list.push(r);else index.set(k,[r]);}}return index;};
                                                                                                                                                                                                                            
@@ -97,9 +97,10 @@ const discoverLinks=(datasets          )=>{
  const uniqueA=Array.from(indexA.values()).every(v=>v.length===1),uniqueB=Array.from(indexB.values()).every(v=>v.length===1);
  const generic=!semanticKey(ha)||!semanticKey(hb),required=generic ? .8 : isIdField(ha) ? .5 : .6;
  const singleton=matches===1&&indexA.size===1&&indexB.size===1&&!generic;
- const qualified=(matches>=2||singleton)&&Math.max(coverageA,coverageB)>=required&&(uniqueA||uniqueB);
- const reason=qualified?'Matched':!matches?'No shared values':!uniqueA&&!uniqueB?'Many-to-many: manual review required':matches<2&&!singleton?'Too few shared values':'Low value overlap';
- result.push({a,b,ha,hb,matches,coverageA,coverageB,uniqueA,uniqueB,qualified,reason,indexA,indexB});
+ const geographic=/(zip|postal)(?:_code)?(?:_prefix)?$/.test(safeField(ha))&&/(zip|postal)(?:_code)?(?:_prefix)?$/.test(safeField(hb));
+ const qualified=!geographic&&(matches>=2||singleton)&&Math.max(coverageA,coverageB)>=required&&(uniqueA||uniqueB);
+ const reason=qualified?'Matched':geographic&&matches?'Shared postal-code values; geographic comparison only, not identity.':!matches?'No shared values':!uniqueA&&!uniqueB?'Many-to-many: manual review required':matches<2&&!singleton?'Too few shared values':'Low value overlap';
+ result.push({a,b,ha,hb,matches,coverageA,coverageB,uniqueA,uniqueB,qualified,reason,aggregateOnly:geographic&&matches>0,indexA,indexB});
  }}
  return result.sort((a,b)=>Number(b.qualified)-Number(a.qualified)||Number(isIdField(b.ha))-Number(isIdField(a.ha))||Math.max(b.coverageA,b.coverageB)-Math.max(a.coverageA,a.coverageB)||b.matches-a.matches);
 };
@@ -184,7 +185,7 @@ async function* collectDatasets(file,buffer){
 }
 function analyze(tables){
  const links=discoverLinks(tables);
- const relationships=links.map(l=>({a:{id:l.a.id,name:l.a.name},b:{id:l.b.id,name:l.b.name},ha:l.ha,hb:l.hb,matches:l.matches,coverageA:l.coverageA,coverageB:l.coverageB,uniqueA:l.uniqueA,uniqueB:l.uniqueB,qualified:l.qualified,reason:l.reason}));
+ const relationships=links.map(l=>({a:{id:l.a.id,name:l.a.name},b:{id:l.b.id,name:l.b.name},ha:l.ha,hb:l.hb,matches:l.matches,coverageA:l.coverageA,coverageB:l.coverageB,uniqueA:l.uniqueA,uniqueB:l.uniqueB,qualified:l.qualified,reason:l.reason,aggregateOnly:l.aggregateOnly}));
  const datasets=tables.map(d=>({...d,rows:enrichRows(d,links),serverAnalyzed:true}));
  return {datasets,relationships};
 }

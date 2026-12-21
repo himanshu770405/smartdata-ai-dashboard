@@ -173,7 +173,9 @@ async function discover(c,tables,progress){
    const counts=(await query(c,"SELECT count(*) n,coalesce(sum(a.n),0) matched_a,coalesce(sum(b.n),0) matched_b FROM "+x.k+" a INNER JOIN "+y.k+" b USING(k)"))[0];
    const matches=number(counts.n),matchedRowsA=number(counts.matched_a),matchedRowsB=number(counts.matched_b),unmatchedRowsA=a.fullRowCount-matchedRowsA,unmatchedRowsB=b.fullRowCount-matchedRowsB;
    const coverageA=matches/Math.max(1,x.size),coverageB=matches/Math.max(1,y.size),generic=!semantic(h)||!semantic(k),singleton=matches===1&&x.size===1&&y.size===1&&!generic;
-   const qualified=(matches>=2||singleton)&&Math.max(coverageA,coverageB)>=(generic?.8:isId(h)?.5:.6)&&(x.unique||y.unique);
+   const geographic=postal(h)&&postal(k);
+   // Postal codes are geographic group labels, never person/entity identifiers.
+   const qualified=!geographic&&(matches>=2||singleton)&&Math.max(coverageA,coverageB)>=(generic?.8:isId(h)?.5:.6)&&(x.unique||y.unique);
    let joinPreview,previewKind;
    if(matches>0){
     // Preview is bounded and only uses a safe lookup join. Many-to-many pairs show key frequencies instead of multiplying rows.
@@ -181,9 +183,9 @@ async function discover(c,tables,progress){
      const leftFields=[h,...a.headers.filter(v=>v!==h&&isLabel(v)&&!isId(v)).slice(0,2)],rightFields=[k,...b.headers.filter(v=>v!==k&&isLabel(v)&&!isId(v)).slice(0,2)];
      const cols=[...leftFields.map(v=>"left("+ "cast(a."+qi(v)+" as varchar),160) AS "+qi("Left · "+v)),...rightFields.map(v=>"left(cast(b."+qi(v)+" as varchar),160) AS "+qi("Right · "+v))];
      try{joinPreview=await query(c,"SELECT "+cols.join(",")+" FROM "+a.table+" a JOIN "+b.table+" b ON "+normalized("a."+qi(h))+"="+normalized("b."+qi(k))+" WHERE "+normalized("a."+qi(h))+"<>'' LIMIT 5");previewKind="joined";}catch{}
-    }else if(!x.unique&&!y.unique){joinPreview=await query(c,"SELECT left(a.k,160) AS "+qi("Shared key")+",a.n AS "+qi("Left rows")+",b.n AS "+qi("Right rows")+" FROM "+x.k+" a JOIN "+y.k+" b USING(k) LIMIT 5");previewKind="key-counts";}
+    }else if(geographic||(!x.unique&&!y.unique)){joinPreview=await query(c,"SELECT left(a.k,160) AS "+qi("Shared key")+",a.n AS "+qi("Left rows")+",b.n AS "+qi("Right rows")+" FROM "+x.k+" a JOIN "+y.k+" b USING(k) LIMIT 5");previewKind="key-counts";}
    }
-   links.push({a:compactMeta(a),b:compactMeta(b),ha:h,hb:k,matches,coverageA,coverageB,matchedRowsA,matchedRowsB,unmatchedRowsA,unmatchedRowsB,totalRowsA:a.fullRowCount,totalRowsB:b.fullRowCount,joinPreview,previewKind,uniqueA:x.unique,uniqueB:y.unique,qualified,aggregateOnly:!qualified&&postal(h)&&postal(k)&&matches>0&&Math.max(coverageA,coverageB)>=.5,reason:qualified?"Matched":postal(h)&&postal(k)&&matches>0?"Shared postal keys; aggregate only (never multiply rows)":!matches?"No shared values":!x.unique&&!y.unique?"Many-to-many: review required":matches<2&&!singleton?"Too few shared values":"Low value overlap"});
+   links.push({a:compactMeta(a),b:compactMeta(b),ha:h,hb:k,matches,coverageA,coverageB,matchedRowsA,matchedRowsB,unmatchedRowsA,unmatchedRowsB,totalRowsA:a.fullRowCount,totalRowsB:b.fullRowCount,joinPreview,previewKind,uniqueA:x.unique,uniqueB:y.unique,qualified,aggregateOnly:geographic&&matches>0,reason:qualified?"Matched":geographic&&matches>0?"Shared postal-code values; geographic comparison only, not an identity match. No raw rows are joined.":!matches?"No shared values":!x.unique&&!y.unique?"Many-to-many: review required":matches<2&&!singleton?"Too few shared values":"Low value overlap"});
   }
   if(tested%20===0)progress?.("Matching dataset relationships",70);
  }
@@ -334,7 +336,7 @@ async function buildConnected(c,tables,links){
  if(orderCount!==orders.fullRowCount||lineCount!==items.fullRowCount)throw Error("Connected relationship would multiply rows; model was not published");
  const states=(await query(c,"SELECT DISTINCT customer_state v FROM connected_orders WHERE customer_state IS NOT NULL ORDER BY 1 LIMIT 100")).map(x=>String(x.v));
  const statuses=(await query(c,"SELECT DISTINCT order_status v FROM connected_orders WHERE order_status IS NOT NULL ORDER BY 1 LIMIT 100")).map(x=>String(x.v));
- return {kind:"commerce",states,statuses,hasPayments:!!payments,hasReviews:!!reviews,hasCustomers:!!customers,hasFreight:!!field(items,"freight_value"),hasDelivery:!!field(orders,"order_delivered_customer_date"),hasLate:!!field(orders,"order_estimated_delivery_date"),members:[orders,items,customers,products,sellers,payments,reviews,translation].filter(Boolean).map(compactMeta),identity:customers&&field(customers,"customer_unique_id")?"Unique customer ID":"Customer ID"};
+ return {kind:"commerce",states,statuses,hasPayments:!!payments,hasReviews:!!reviews,hasCustomers:!!customers,hasFreight:!!field(items,"freight_value"),hasDelivery:!!field(orders,"order_delivered_customer_date"),hasLate:!!field(orders,"order_estimated_delivery_date"),members:[orders,items,customers,products,sellers,payments,reviews,translation].filter(Boolean).map(compactMeta),orderBridge:{hub:compactMeta(orders),factIds:[items,payments,reviews].filter(Boolean).map(t=>t.id)},identity:customers&&field(customers,"customer_unique_id")?"Unique customer ID":"Customer ID"};
 }
 async function connectedReport(c,m,options={}){
  const grain=["week","month","year","quarter"].includes(options.grain)?options.grain:"all",trend=["week","month","year"].includes(options.trendGrain)?options.trendGrain:"month";
@@ -412,7 +414,16 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
   if(!tables.length)return {datasets:[],relationships:[],errors,warnings,files:responseFiles,session:null};
   onProgress?.("Matching all cleaned tables on server",65,"match");
   const {links,warning}=await discover(c,tables,onProgress);if(warning)warnings.push(warning);
-  let model=null,connected=null;try{onProgress?.("Building connected multi-table business model",72,"match");model=await buildConnected(c,tables,links);if(model)connected=await connectedReport(c,model);}catch(e){warnings.push("A connected business model could not be validated; individual source analysis is still available.");model=null;}
+  let model=null,connected=null;try{onProgress?.("Building connected multi-table business model",72,"match");model=await buildConnected(c,tables,links);if(model){
+   connected=await connectedReport(c,model);
+   // Only advertise a bridge after the verified commerce model successfully
+   // built its independently aggregated order-level facts and report.
+   const facts=new Set(model.orderBridge.factIds);
+   for(const l of links)if(!l.qualified&&!l.aggregateOnly&&l.matches>0&&!l.uniqueA&&!l.uniqueB&&safeKey(l.ha)==="order_id"&&safeKey(l.hb)==="order_id"&&facts.has(l.a.id)&&facts.has(l.b.id)){
+    l.bridgeVia=model.orderBridge.hub;
+    l.reason="Connected in Business insights via the verified orders table. Facts are aggregated separately by order ID before combining; direct row joins remain disabled.";
+   }
+  }}catch(e){warnings.push("A connected business model could not be validated; individual source analysis is still available.");model=null;}
   const datasets=[];
   for(let i=0;i<tables.length;i++){
    const d=tables[i];onProgress?.("Building full-data insights: "+d.name,75+Math.floor(i/tables.length*20),"chart");
