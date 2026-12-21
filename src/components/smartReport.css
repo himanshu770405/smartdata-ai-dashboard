@@ -1,0 +1,33 @@
+/* SmartData's own compact analytical canvas — not a copy of the reference. */
+.executive-report .smart-report-board{display:grid;gap:12px;min-width:0;container-type:inline-size}
+.smart-report-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:3px 0 1px}
+.smart-report-top h3,.smart-alerts h3,.smart-data-explorer h3{margin:0 0 4px;font-size:15px;font-weight:740;color:#e5effa}
+.smart-report-top small,.smart-alerts>small{font-size:11px;color:#a2b4c8;line-height:1.5;display:block}
+.smart-quick-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;flex:1 1 360px;max-width:650px}
+.smart-quick-filters label{min-width:0;display:grid;gap:4px;font-size:11px;color:#a6bac9}
+.smart-quick-filters label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.smart-quick-filters select{width:100%;min-width:0;padding:8px}
+.smart-report-board .executive-kpis{margin:0;grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr));gap:9px}
+.smart-report-board .executive-kpis .card{border-top:2px solid #59b8b0;background:linear-gradient(145deg,#142638,#111c2c);container-type:inline-size}
+.smart-report-board .executive-kpis .kl{font-size:11px;min-height:26px;line-height:1.2}
+.smart-report-board .executive-kpis .ks{font-size:10px;line-height:1.45;overflow-wrap:anywhere}
+.smart-report-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:10px;align-items:start}
+.smart-wide{grid-column:span 6;min-width:0}
+.smart-report-grid .panel{border-color:#2a4153;border-radius:10px;background:#112131;margin:0;padding:12px}
+.smart-report-grid .interactive-chart .paneltitle{margin-bottom:8px}
+.smart-report-grid .interactive-chart .report-trend{max-height:180px}
+.smart-report-grid .chart-scope{line-height:1.35}
+.smart-report-grid .chart-list{margin-top:8px;padding-top:8px}
+.smart-report-grid .chart-list summary{cursor:pointer;font-size:11px;color:#afc6d4;padding:4px 0}
+.smart-report-grid .chart-list[open] summary{margin-bottom:5px}
+.smart-report-grid .chart-selection{font-size:10px;gap:4px;margin-bottom:7px}
+.smart-report-grid .chart-hit{padding:3px 5px}
+.smart-report-grid .chart-rows{max-height:245px;overflow:auto;overscroll-behavior:contain}
+.smart-alerts .report-table{margin-top:10px;max-height:265px;overflow:auto}
+.smart-alerts td,.smart-alerts th{font-size:11px;text-align:left}
+.smart-alerts td:nth-child(2){white-space:normal;min-width:160px;max-width:280px}
+.smart-connected{display:grid;gap:10px;border-top:1px solid #324456;padding-top:12px;min-width:0}
+.smart-data-explorer{min-width:0}.smart-data-explorer .table{margin-top:8px}
+@container(min-width:1000px){.smart-wide{grid-column:span 4}}
+@container(max-width:650px){.smart-report-grid{grid-template-columns:minmax(0,1fr)}.smart-wide{grid-column:1}.smart-report-board .executive-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.smart-quick-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.smart-quick-filters label{min-width:0}}
+@media print{.smart-quick-filters,.smart-report-grid .chart-selection{display:none!important}.smart-report-grid{display:block}.smart-wide{break-inside:avoid;margin:0 0 8px}}
