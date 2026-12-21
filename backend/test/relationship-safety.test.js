@@ -73,6 +73,12 @@ test('live workspace cross-filter propagates source selection across verified pa
   assert.equal(totals(result).Orders,2);assert.equal(totals(result)['Item sales'],100);assert.equal(totals(result)['Recorded payments'],100);
   assert.equal(totals(result)['Average review score'],3.5);
   assert.equal(result.connected.crossScope,'cohort');
+  const connectedHighlight=result.connected.charts.find(x=>x.filterId==='category')?.highlight||result.connected.charts.find(x=>!x.trend)?.highlight;
+  assert.ok(connectedHighlight);assert.ok(connectedHighlight.values.reduce((a,b)=>a+(b||0),0)>=connectedHighlight.selectedValues.reduce((a,b)=>a+(b||0),0));
+  const scopedItems=await queryLargeAnalytics(r.session,table(full,'olist_order_items_dataset.csv').id,{highlightContext:true,filters:result.filters});
+  assert.equal(scopedItems.records,3);assert.ok(scopedItems.highlight.baselineRecords>3);
+  assert.equal(scopedItems.highlight.rows.filter(x=>x.matching).length,3);
+
   assert.ok(result.cards.every(c=>c.records<=c.totalRows&&c.preview.length<=5));
   const restored=await queryLargeAnalytics(r.session,'__workspace',{selection:null});
   assert.deepEqual(restored.cards.map(c=>c.records),full.cards.map(c=>c.records));
