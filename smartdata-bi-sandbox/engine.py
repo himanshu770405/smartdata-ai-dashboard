@@ -1,4 +1,3 @@
-"""Sandbox V3 entry point; submitted sources and V2 remain preserved."""
-from relational_engine_v3 import AdvancedRelationalEngine, CompatibilityFixedEngine, clean_scalar
-
-__all__ = ["AdvancedRelationalEngine", "CompatibilityFixedEngine", "clean_scalar"]
+"""Sandbox V4 entry point, keeping earlier engines for reproducibility."""
+from relational_engine_v4 import AdvancedRelationalEngine, CompatibilityFixedEngine, SmartDataV4Engine, SmartDataV3Engine, clean_scalar
+__all__ = ["AdvancedRelationalEngine","CompatibilityFixedEngine","SmartDataV4Engine","SmartDataV3Engine","clean_scalar"]
