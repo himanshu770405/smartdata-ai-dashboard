@@ -218,6 +218,9 @@ test('Task 2: source analytics, workspace cards and commerce detail share verifi
   const detailed=await queryLargeAnalytics(r.session,'__connected',{filters});
   assert.equal(detailed.crossScope,'cohort');assert.equal(detailed.kpis.find(k=>k.label==='Item sales').value,100);
   assert.deepEqual(detailed.kpis,workspace.connected.kpis);
+  assert.deepEqual(workspace.connected.workspaceFilters,detailed.workspaceFilters);
+  assert.deepEqual(workspace.connected.scope.workspace,detailed.scope.workspace);
+  assert.ok(workspace.connected.scope.workspace.applied);
   const paymentStats=await queryLargeAnalytics(r.session,payments.id,{metric:'payment_value',filters});
   assert.equal(paymentStats.records,4);assert.equal(paymentStats.total,100);
   const local=await queryLargeAnalytics(r.session,items.id,{metric:'freight_value',filters,dimension:'seller_id',dimensionValue:'s1'});
@@ -250,5 +253,24 @@ test('Task 2: exact full-data paginated results, original date anchor and indepe
   assert.equal(alone.scope.workspace.filters.length,1);assert.ok(alone.keyInsights.some(i=>i.includes('unchanged')));
   const reset=await queryLargeAnalytics(r.session,tx.id,{metric:'Revenue',filters:[]});
   assert.equal(reset.records,n);assert.equal(reset.total,n);
+ });
+});
+
+test('Task 4: connected report distinguishes verified partial order scope and independent filters',async()=>{
+ await analyze({...files,'warehouses.csv':'warehouse_id,warehouse_name\nw1,East\nw2,West\n'},async r=>{
+  const warehouse=r.datasets.find(d=>d.name.endsWith('warehouses.csv')),customer=r.datasets.find(d=>d.name.endsWith('olist_customers_dataset.csv'));
+  const unlinked={kind:'table',tableId:warehouse.id,column:'warehouse_name',value:'East',period:'month'};
+  const linked={kind:'table',tableId:customer.id,column:'customer_city',value:'City A',period:'month'};
+  const a=await queryLargeAnalytics(r.session,'__workspace',{filters:[unlinked]});
+  assert.equal(a.connected.crossScope,'independent');assert.equal(a.connected.scope.workspace.status,'unlinked');
+  assert.equal(a.connected.kpis.find(k=>k.label==='Item sales').value,150);
+  const b=await queryLargeAnalytics(r.session,'__workspace',{filters:[linked,unlinked]});
+  assert.equal(b.connected.crossScope,'cohort');assert.equal(b.connected.scope.workspace.status,'partial');
+  assert.equal(b.connected.kpis.find(k=>k.label==='Item sales').value,30);
+  assert.equal(b.connected.workspaceFilters.length,2);assert.ok(b.connected.scope.workspace.evidence.unreachable.length);
+  const c=await queryLargeAnalytics(r.session,'__connected',{filters:[linked,unlinked]});
+  assert.deepEqual(c.scope.workspace,b.connected.scope.workspace);
+  const reset=await queryLargeAnalytics(r.session,'__workspace',{filters:[]});
+  assert.equal(reset.connected.crossScope,'all');assert.equal(reset.connected.scope.workspace.status,'all');assert.equal(reset.connected.kpis.find(k=>k.label==='Item sales').value,150);
  });
 });
