@@ -229,3 +229,13 @@ test('scoped preview notes explicitly label captured rows while keeping whole-so
  assert.match(r.html,/connect-src 'none'/);
  r.click('Connected overview');assert.match(r.main.textContent,/captured workspace preview/);
 });
+
+test('offline connected snapshot explicitly labels partial and independent order scope',()=>{
+ const data=fixture([row(1,'9/5/2012')]);
+ const connected={scope:{records:2,totalRows:3,filtered:true,workspace:{status:'partial'}},crossScope:'cohort',kpis:[{label:'Orders',value:2}],charts:[],insights:[],notes:'Test'};
+ data.crossWorkspace={description:'City A AND independent store',cards:[{id:'sales',name:'Sales.csv',scope:'partial',records:2,totalRows:3,headers:[],preview:[]}],connected};
+ data.connected=[{name:'Sales',memberIds:['sales'],report:connected}];data.activeSlide='cross';
+ const r=render(data);assert.match(r.main.textContent,/Partial verified order scope/);
+ connected.crossScope='independent';connected.scope.workspace.status='unlinked';
+ const restored=render(data);assert.match(restored.main.textContent,/Independent order model/);
+});
