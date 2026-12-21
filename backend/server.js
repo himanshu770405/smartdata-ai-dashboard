@@ -249,11 +249,11 @@ async function startLargeJob(files,res,temporary=false){
  }catch(e){job.status="failed";job.result={ok:false,error:errMsg(e),warnings,errors:[{name:"Server processing",message:errMsg(e)}]};if(cloudId)await dbWrite("processing_jobs",{status:"failed",error_message:errMsg(e).slice(0,1000)},cloudId).catch(()=>{});}
  finally{job.updated=Date.now();await Promise.all(files.map(f=>unlink(f.path).catch(()=>{})));if(!job.session&&job.dir)await rm(job.dir,{recursive:true,force:true}).catch(()=>{});activeJobs=Math.max(0,activeJobs-1);if(job.releaseRequested)await cleanupJob(job);}
 }
-app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.8.0",supportedArchives:["zip","7z"],supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
+app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.8.1",supportedArchives:["zip","7z"],supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
 app.get("/api/status",async(_req,res)=>{
  let cloud={ok:false,database:false,privateStorage:false};
  if(configured()){try{cloud=await bridge({action:"ping"});}catch{}}
- res.json({ok:true,version:"2.8.0",supportedArchives:["zip","7z"],supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
+ res.json({ok:true,version:"2.8.1",supportedArchives:["zip","7z"],supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
 });
 app.post("/api/upload",(req,res,next)=>{
  const size=Number(req.headers["content-length"]||0);
