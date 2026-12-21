@@ -1,6 +1,4 @@
-"""Sandbox entry point. V2 fixes the traced cross-filter propagation.
-The original user-submitted source remains available in relational_engine.py.
-"""
-from relational_engine_v2 import AdvancedRelationalEngine, clean_scalar
+"""Sandbox V3 entry point; submitted sources and V2 remain preserved."""
+from relational_engine_v3 import AdvancedRelationalEngine, CompatibilityFixedEngine, clean_scalar
 
-__all__ = ["AdvancedRelationalEngine", "clean_scalar"]
+__all__ = ["AdvancedRelationalEngine", "CompatibilityFixedEngine", "clean_scalar"]
