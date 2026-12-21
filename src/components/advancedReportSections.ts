@@ -22,3 +22,8 @@ export function reportGroups<T extends {column?:string;labels:string[];values:nu
  }
  return result;
 }
+
+/** Only use a snapshot when its filter stack is the currently confirmed one. */
+export function confirmedScoped<T>(candidate:T|undefined,compatible:(candidate:T)=>boolean):T|undefined{
+ return candidate&&compatible(candidate)?candidate:undefined;
+}
