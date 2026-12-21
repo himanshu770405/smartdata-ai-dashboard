@@ -453,7 +453,7 @@ const CONNECTED_FILTERS=[
 const availableDimensions=d=>d.profile.dimensions.filter(h=>d.headers.includes(h));
 const selectableDimension=(d,h)=>availableDimensions(d).includes(h);
 const dimensionKind=(d,h)=>d.profile.fieldTypes.find(f=>f.name===h)?.kind;
-const dimensionExpression=(d,h,trend)=>dimensionKind(d,h)==="date"&&!/^(day|month|year|week)$/i.test(h)?"cast(date_trunc("+qs(trend)+","+dateVal(qi(h),d.profile.dateOrder)+") AS VARCHAR)":"cast("+qi(h)+" AS VARCHAR)";
+const dimensionExpression=(d,h,trend)=>dimensionKind(d,h)==="date"&&!/^(day|month|year|week)$/i.test(h)?"substr(cast(date_trunc("+qs(trend)+","+dateVal(qi(h),d.profile.dateOrder)+") AS VARCHAR),1,10)":"cast("+qi(h)+" AS VARCHAR)";
 const chooseDimension=(d,wanted)=>selectableDimension(d,wanted)?wanted:d.profile.autoDimensions.find(h=>d.headers.includes(h))||availableDimensions(d).find(h=>dimensionKind(d,h)==="date")||availableDimensions(d)[0]||"";
 // Breadth-first propagation using only verified lookup keys. Equal-length competing paths
 // are not arbitrarily chosen. A semi-join can never multiply a target's original rows.
@@ -470,7 +470,7 @@ async function workspaceReport(c,session,options){
    const def=CONNECTED_FILTERS.find(f=>f.id===selection.filterId);
    if(!orders||!def||(def.id==="payment"&&!model.hasPayments))throw Error("No verified order cohort for this selection.");
    const period=["week","month","year"].includes(selection.period)?selection.period:trend;
-   const expr=def.period?"cast(date_trunc("+qs(period)+","+qi(def.column)+") AS VARCHAR)":qi(def.column);
+   const expr=def.period?"substr(cast(date_trunc("+qs(period)+","+qi(def.column)+") AS VARCHAR),1,10)":qi(def.column);
    seed=orders;seedPredicate=normalized(qi(orderKey))+" IN (SELECT order_key FROM "+def.table+" WHERE "+expr+"="+qs(selection.value)+")";
    description=def.title+" = "+selection.value+" (whole matching orders)";
    appliedSelection={kind:"commerce",filterId:def.id,value:selection.value,period};
