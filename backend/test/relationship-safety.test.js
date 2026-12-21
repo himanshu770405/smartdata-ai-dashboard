@@ -195,3 +195,60 @@ test('compound key lookup uses complete tuples, not mistaken component-wise join
   assert.equal(exact.cards.find(x=>x.name.endsWith('events.csv')).value,30);
  });
 });
+
+test('Task 2: source analytics, workspace cards and commerce detail share verified scope without multiplying rows',async()=>{
+ await analyze(files,async r=>{
+  const source=name=>r.datasets.find(d=>d.name.endsWith(name));
+  const items=source('olist_order_items_dataset.csv'),translation=source('product_category_name_translation.csv'),customers=source('olist_customers_dataset.csv'),orders=source('olist_orders_dataset.csv'),payments=source('olist_order_payments_dataset.csv');
+  const linkedColumn=Object.entries(items.serverAnalytics.previewFilterTargets).find(([,t])=>t.tableId===translation.id&&t.column==='product_category_name_english')?.[0];
+  assert.ok(linkedColumn,'translated category has a verified original source');
+  const byCategory=await queryLargeAnalytics(r.session,items.id,{metric:'__count',dimension:linkedColumn});
+  const category=byCategory.groups.find(g=>g.filterTarget?.tableId===translation.id&&g.filterTarget.column==='product_category_name_english');
+  // The displayed enriched label is mapped to its actual source column.
+  assert.ok(category,JSON.stringify(items.serverAnalytics.groups.map(g=>[g.column,g.filterTarget])));
+  assert.ok(category.labels.includes('Alpha'));
+  const pick={kind:'table',...category.filterTarget,value:'Alpha'},filters=[pick];
+  const workspace=await queryLargeAnalytics(r.session,'__workspace',{filters});
+  const stats=await queryLargeAnalytics(r.session,items.id,{metric:'freight_value',filters});
+  assert.equal(stats.records,3);assert.equal(stats.total,6);assert.equal(stats.scope.totalRows,5);assert.equal(stats.scope.filtered,true);
+  assert.equal(stats.scope.workspace.status,'linked');assert.equal(stats.scope.workspace.filters.length,1);
+  assert.equal(stats.records,workspace.cards.find(c=>c.id===items.id).records);
+  assert.equal(stats.preview.length,3);assert.ok(stats.preview.every(x=>['p1','p2'].includes(x.product_id)));
+  assert.equal(stats.quality.find(x=>x.name==='product_id').present,3);
+  const detailed=await queryLargeAnalytics(r.session,'__connected',{filters});
+  assert.equal(detailed.crossScope,'cohort');assert.equal(detailed.kpis.find(k=>k.label==='Item sales').value,100);
+  assert.deepEqual(detailed.kpis,workspace.connected.kpis);
+  const paymentStats=await queryLargeAnalytics(r.session,payments.id,{metric:'payment_value',filters});
+  assert.equal(paymentStats.records,4);assert.equal(paymentStats.total,100);
+  const local=await queryLargeAnalytics(r.session,items.id,{metric:'freight_value',filters,dimension:'seller_id',dimensionValue:'s1'});
+  assert.equal(local.records,2);assert.equal(local.total,4);assert.equal(local.scope.totalRows,5);assert.ok(local.scope.filters.some(x=>x.includes('seller_id')));
+  const city={kind:'table',tableId:customers.id,column:'customer_city',value:'City C',period:'month'};
+  const empty=await queryLargeAnalytics(r.session,items.id,{metric:'freight_value',filters:[pick,city]});
+  assert.equal(empty.records,0);assert.equal(empty.total,0);assert.deepEqual(empty.preview,[]);assert.ok(empty.quality.every(q=>q.present===0&&q.missing===0));
+  const trend=await queryLargeAnalytics(r.session,orders.id,{metric:'__count',trendGrain:'week'});
+  assert.equal(trend.trend.filterTarget.tableId,orders.id);assert.equal(trend.trend.filterTarget.period,'week');
+  const period=await queryLargeAnalytics(r.session,orders.id,{metric:'__count',filters:[{kind:'table',...trend.trend.filterTarget,value:trend.trend.labels[0]}]});
+  assert.equal(period.records,3);
+  const reset=await queryLargeAnalytics(r.session,items.id,{metric:'freight_value',filters:[]});
+  assert.equal(reset.records,5);assert.equal(reset.total,15);assert.equal(reset.scope.filtered,false);assert.equal(items.serverAnalytics.records,5);
+ });
+});
+
+test('Task 2: exact full-data paginated results, original date anchor and independent tables',async()=>{
+ const n=120000;
+ const records='customer_id,transaction_id,Revenue,event_date,Region\n'+Array.from({length:n},(_,i)=>'c'+(i%2+1)+',t'+i+',1,'+(i%2===0?'2024-01-01':'2025-01-01')+','+(i%4===0?'':'North')).join('\n')+'\n';
+ await analyze({'customers.csv':'customer_id,customer_name\nc1,Alice\nc2,Bob\n','transactions.csv':records,'unrelated.csv':'warehouse_id,location\nw1,East\nw2,West\n'},async r=>{
+  const customer=r.datasets.find(d=>d.name.endsWith('customers.csv')),tx=r.datasets.find(d=>d.name.endsWith('transactions.csv')),independent=r.datasets.find(d=>d.name.endsWith('unrelated.csv'));
+  const filters=[{kind:'table',tableId:customer.id,column:'customer_name',value:'Alice'}];
+  const page=await queryLargeAnalytics(r.session,tx.id,{metric:'Revenue',filters,page:599});
+  assert.equal(page.records,60000);assert.equal(page.total,60000);assert.equal(page.page,599);assert.equal(page.preview.length,100);assert.ok(page.preview.every(row=>row.customer_id==='c1'));
+  assert.equal(page.quality.find(q=>q.name==='Region').missing,30000);
+  const relative=await queryLargeAnalytics(r.session,tx.id,{metric:'Revenue',filters,grain:'month'});
+  assert.equal(relative.records,0,'relative time window stays anchored to latest original source date');
+  const alone=await queryLargeAnalytics(r.session,independent.id,{metric:'__count',filters});
+  assert.equal(alone.records,2);assert.equal(alone.scope.filtered,false);assert.equal(alone.scope.workspace.status,'unlinked');
+  assert.equal(alone.scope.workspace.filters.length,1);assert.ok(alone.keyInsights.some(i=>i.includes('unchanged')));
+  const reset=await queryLargeAnalytics(r.session,tx.id,{metric:'Revenue',filters:[]});
+  assert.equal(reset.records,n);assert.equal(reset.total,n);
+ });
+});

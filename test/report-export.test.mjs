@@ -222,3 +222,10 @@ test('cross-filter snapshot captures every table scope; offline never promises n
   assert.match(r.html,/connect-src 'none'/);
  }
 });
+test('scoped preview notes explicitly label captured rows while keeping whole-source inventory and offline security',()=>{
+ const data=fixture([row(123456789,'9/5/2012')]);data.tables[0].scopeNote='1 / 500,000 source rows · Verified key path · captured workspace preview';
+ const r=render(data);
+ assert.match(r.main.textContent,/1 \/ 500,000 source rows · Verified key path/);
+ assert.match(r.html,/connect-src 'none'/);
+ r.click('Connected overview');assert.match(r.main.textContent,/captured workspace preview/);
+});

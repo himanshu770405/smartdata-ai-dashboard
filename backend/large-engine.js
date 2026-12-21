@@ -199,7 +199,7 @@ function viewSQL(d,tables,links){
   const primary=(id,h)=>{const t=byId.get(id),e=entity(t);return !e||!semantic(h)||semantic(h)===e;};
   if(l.uniqueB&&primary(l.b.id,l.hb))add(l.a.id,l.b.id,l.ha,l.hb);if(l.uniqueA&&primary(l.a.id,l.ha))add(l.b.id,l.a.id,l.hb,l.ha);
  }
- const seen=new Set([d.id]),queue=[{d,alias:"t0",depth:0}],cols=["t0.*"],joined=[],outHeaders=[...d.headers],used=new Set(d.headers.map(h=>h.toLowerCase()));
+ const seen=new Set([d.id]),queue=[{d,alias:"t0",depth:0}],cols=["t0.*"],joined=[],outHeaders=[...d.headers],used=new Set(d.headers.map(h=>h.toLowerCase())),origins=Object.fromEntries(d.headers.map(h=>[h,{tableId:d.id,column:h}]));
  for(let i=0;i<queue.length;i++){
   const from=queue[i];if(from.depth>=3)continue;
   for(const edge of bySource.get(from.d.id)||[]){
@@ -209,14 +209,14 @@ function viewSQL(d,tables,links){
    const base=safeKey(semantic(edge.from)||semantic(edge.to)||entity(target)||"related");
    for(const h of target.headers.filter(h=>h!==edge.to&&!isId(h)&&(isLabel(h)||dateField(h)))){
     const hs=safeKey(h);let label=hs===base||hs.startsWith(base+"_")||hs.includes("_"+base+"_")?hs:base+"_"+hs;
-    if(!label||used.has(label.toLowerCase()))continue;used.add(label.toLowerCase());outHeaders.push(label);cols.push(alias+"."+qi(h)+" AS "+qi(label));
+    if(!label||used.has(label.toLowerCase()))continue;used.add(label.toLowerCase());outHeaders.push(label);origins[label]={tableId:target.id,column:h};cols.push(alias+"."+qi(h)+" AS "+qi(label));
    }
    seen.add(target.id);queue.push({d:target,alias,depth:from.depth+1});
    if(queue.length>=16)break;
   }
   if(queue.length>=16)break;
  }
- return {sql:"SELECT "+cols.join(",")+" FROM "+d.table+" t0 "+joined.join(" "),headers:outHeaders};
+ return {sql:"SELECT "+cols.join(",")+" FROM "+d.table+" t0 "+joined.join(" "),headers:outHeaders,origins};
 }
 const tokenPattern=(h,re)=>re.test(safeKey(h));
 const identifier=h=>isId(h)||postal(h)||tokenPattern(h,/(?:^|_)(?:id|ids|code|codes|postalcode|zipcode|postcode|pincode|serial|sku|uuid|guid|ean|upc|isbn|vin|phone|mobile|account_number|card_number|routing_number|identifier|sequence|sequential|index|row_number)(?:_|$)/)||/^(?:customer|product|order|seller|user|employee|account|invoice|transaction|item|record)(?:id|code|number|no)$/.test(safeKey(h));
@@ -249,7 +249,7 @@ async function profile(c,d){
  const dateOrder=await inferDateOrder(c,d.view,dateColumn);
  return {quality,metrics,dimensions,autoDimensions,dateColumn,dateOrder,fieldTypes};
 }
-async function aggregate(c,d,options={}){
+async function aggregate(c,d,options={},workspace=null,tables=[d],origins=null){
  const {metrics,dimensions,autoDimensions,dateColumn,dateOrder,quality,fieldTypes}=d.profile;
  const fallback=fieldTypes.find(f=>f.kind==="additive")||fieldTypes.find(f=>["nonadditive","numeric"].includes(f.kind));
  const field=options.metric==="__count"?null:fieldTypes.find(f=>f.name===options.metric)||(options.metric?null:fallback);
@@ -261,37 +261,63 @@ async function aggregate(c,d,options={}){
  const mode=options.rankMode==="bottom"?"ASC":"DESC",limit=Number(options.rankCount)===20?20:10;
  const grain=["week","month","year","quarter"].includes(options.grain)?options.grain:"all";
  const trendGrain=["week","month","year"].includes(options.trendGrain)?options.trendGrain:"month";
- const where=[],filters=[];
- if(dateColumn&&grain!=="all"){const days={week:7,month:30,quarter:90,year:365}[grain];const date=dateVal(qi(dateColumn),dateOrder);where.push(date+">=(SELECT max("+date+") FROM "+d.view+") - INTERVAL '"+days+" days'");filters.push("Last "+days+" days of available "+dateColumn);}
+ const where=[],filters=[...(workspace?.filters.length?[workspace.label]:[])];
+ if(dateColumn&&grain!=="all"){const days={week:7,month:30,quarter:90,year:365}[grain];const date=dateVal(qi(dateColumn),dateOrder);where.push(date+">=(SELECT max("+date+") FROM "+(d.fullView||d.view)+") - INTERVAL '"+days+" days'");filters.push("Last "+days+" days of available "+dateColumn);}
  if(dateColumn){const date=dateVal(qi(dateColumn),dateOrder);if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.fromDate||""))){where.push(date+">=try_cast("+qs(options.fromDate)+" AS date)");filters.push("From "+options.fromDate);}if(/^\d{4}-\d{2}-\d{2}$/.test(String(options.toDate||""))){where.push(date+"<=try_cast("+qs(options.toDate)+" AS date)");filters.push("Through "+options.toDate);}}
  if(dimensions.includes(options.dimension)&&String(options.dimensionValue||"").trim()){const v=String(options.dimensionValue).trim().slice(0,200);where.push(normalized(qi(options.dimension))+"=lower("+qs(v)+")");filters.push(options.dimension+" = "+v);}
  const search=String(options.search||"").trim().slice(0,100);
  if(search){where.push("("+d.displayHeaders.map(h=>"contains(lower(coalesce(cast("+qi(h)+" as varchar),'')),lower("+qs(search)+"))").join(" OR ")+")");filters.push("Search: "+search);}
  const filter=where.length?" WHERE "+where.join(" AND "):"";
- const missingTerms=filter?quality.map((f,i)=>",count(*) FILTER (WHERE "+qi(f.name)+" IS NULL) AS missing_"+i).join(""):"";
+ const scoped=!!filter||!!workspace?.applied;
+ const missingTerms=scoped?quality.map((f,i)=>",count(*) FILTER (WHERE "+qi(f.name)+" IS NULL) AS missing_"+i).join(""):"";
  const total=(await query(c,"SELECT count(*) n,"+expression+" AS total"+missingTerms+(isNumeric?",count("+value+") numeric_count,avg("+value+") mean,min("+value+") min_value,max("+value+") max_value,stddev_pop("+value+") stddev":"")+" FROM "+d.view+filter))[0];
  const scalar=v=>v==null?null:number(v),records=number(total.n);
  const statistics=isNumeric?{count:number(total.numeric_count),mean:scalar(total.mean),min:scalar(total.min_value),max:scalar(total.max_value),stddev:scalar(total.stddev)}:null;
- const scope={filtered:where.length>0,records,totalRows:d.fullRowCount,filters,rankCount:limit,rankMode:mode==="ASC"?"bottom":"top",trendGrain};
+ const scope={filtered:scoped,records,totalRows:d.fullRowCount,filters,rankCount:limit,rankMode:mode==="ASC"?"bottom":"top",trendGrain,...(workspace?{workspace}: {})};
  const aggregationLabel=metric?AGG_LABELS[aggregation]+" · "+metric:AGG_LABELS.rows;
+ // A displayed field may come from a verified lookup rather than the active table.
+ // Only expose a filter target if the exact original source dimension is known.
+ const sourceFor=h=>{
+  const origin=origins?.[h]||(d.headers.includes(h)?{tableId:d.id,column:h}:null);
+  const source=origin&&tables.find(t=>t.id===origin.tableId);
+  return source&&selectableDimension(source,origin.column)?{source,column:origin.column}:null;
+ };
+ const targetFor=(h,period)=>{
+  const origin=sourceFor(h);if(!origin)return null;
+  return {tableId:origin.source.id,column:origin.column,period:dimensionKind(origin.source,origin.column)==="date"?period:"month",canonicalizeReferral:dimensionKind(origin.source,origin.column)==="text"};
+ };
  const groups=[];
- for(const column of (dimensions.includes(options.dimension)?[options.dimension]:autoDimensions.slice(0,6))){const q=qi(column);const groupLabel="case when lower(trim("+q+"))='refferal' then 'Referral' else coalesce(cast("+q+" as varchar),'(blank)') end";const data=await query(c,"SELECT "+groupLabel+" label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+filter+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+mode+",label LIMIT "+limit);groups.push({column,labels:data.map(x=>String(x.label)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel,scopeKind:"ranked"});}
+ for(const column of (dimensions.includes(options.dimension)?[options.dimension]:autoDimensions.slice(0,6))){
+  const origin=sourceFor(column),target=targetFor(column,trendGrain);
+  const groupLabel=origin?dimensionExpression(origin.source,origin.column,trendGrain,qi(column)):displayGroup(qi(column));
+  const data=await query(c,"SELECT "+groupLabel+" label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+filter+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+mode+",label LIMIT "+limit);
+  groups.push({column,labels:data.map(x=>x.label==null?"(blank)":String(x.label)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel,scopeKind:"ranked",filterTarget:target,selectable:data.map(x=>!!target&&x.label!=null&&String(x.label).length<=500)});
+ }
  const ranking=groups.find(g=>/seller|product|customer|category|item|name/i.test(g.column))||groups[0]||{column:"",labels:[],values:[],groupCount:0};
  let trend={labels:[],values:[],groupCount:0,aggregationLabel};
- if(dateColumn){const date=dateVal(qi(dateColumn),dateOrder);const f=filter?(filter+" AND "):" WHERE ";const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+f+date+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 24");data.reverse();trend={labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel};}
+ if(dateColumn){
+  const origin=sourceFor(dateColumn),date=dateVal(qi(dateColumn),dateOrder),f=filter?(filter+" AND "):" WHERE ";
+  // The displayed trend must use exactly the calendar grouping the target will resolve.
+  const target=origin&&dimensionKind(origin.source,origin.column)==="date"&&(!/^(day|month|year|week)$/i.test(origin.column))&&origin.source.profile.dateOrder===dateOrder?targetFor(dateColumn,trendGrain):null;
+  const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+f+date+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 24");data.reverse();
+  trend={labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel,filterTarget:target};
+ }
+ const previewFilterTargets=Object.fromEntries(d.displayHeaders.flatMap(h=>{const origin=sourceFor(h);return origin&&dimensionKind(origin.source,origin.column)!=="date"?[[h,targetFor(h,"month")]]:[];}));
  const fnum=v=>number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
- const keyInsights=[fnum(records)+" clean records "+(scope.filtered?"match the applied filters":"are in this dataset")+(scope.filtered?" out of "+fnum(d.fullRowCount)+".":".")];
+ const keyInsights=[fnum(records)+" clean records "+(scope.filtered?"match the applicable filters":"are in this dataset")+(scope.filtered?" out of "+fnum(d.fullRowCount)+".":".")];
+ if(workspace?.filters.length&&!workspace.applied)keyInsights.push("Workspace filters have no unambiguous verified path to this table; its global scope is unchanged.");
+ if(workspace?.applied&&(workspace.evidence?.ambiguous?.length||workspace.evidence?.unreachable?.length))keyInsights.push("Only applicable verified paths were used; other selected sources did not have an unambiguous path to this table.");
  const first=groups.find(g=>g.labels.length);
  if(first){const ranked=mode==="ASC"?"Lowest":"Highest";keyInsights.push(ranked+" "+aggregationLabel+" by "+first.column+": "+first.labels[0]+" ("+fnum(first.values[0])+"). Ranked across "+fnum(first.groupCount)+" groups.");}
  if(trend.values.length>1){const peak=Math.max(...trend.values),at=trend.values.indexOf(peak),last=trend.values.at(-1),prior=trend.values.at(-2);keyInsights.push("Among the "+trend.values.length+" displayed dated periods, "+trend.labels[at]+" peaks at "+fnum(peak)+". Latest period "+trend.labels.at(-1)+": "+fnum(last)+" vs "+fnum(prior)+" previously (change "+fnum(last-prior)+").");}
- const scopedMissing=quality.map((f,i)=>({name:f.name,missing:filter?number(total["missing_"+i]):f.missing})).sort((a,b)=>b.missing-a.missing);
+ const scopedMissing=quality.map((f,i)=>({name:f.name,missing:scoped?number(total["missing_"+i]):f.missing})).sort((a,b)=>b.missing-a.missing);
  if(records&&scopedMissing.length){const m=scopedMissing[0];keyInsights.push(m.missing?m.name+" has the most missing values: "+fnum(m.missing)+" of "+fnum(records)+" matching records ("+fnum(m.missing/records*100)+"%).":"No missing cells in the profiled fields for this scope.");}
  if(statistics&&statistics.count>=5&&statistics.stddev>0&&statistics.mean!=null){const outliers=await count(c,"SELECT count(*) n FROM "+d.view+(filter?filter+" AND ":" WHERE ")+"abs("+value+" - ("+statistics.mean+")) >= "+(3*statistics.stddev));keyInsights.push(fnum(outliers)+" of "+fnum(statistics.count)+" valid "+metric+" values are at least 3 population standard deviations from the filtered mean (screening rule, not proof of an error).");}
  if(keyInsights.length<3&&records){keyInsights.push("Applied calculation: "+aggregationLabel+" = "+(total.total==null?"not available":fnum(total.total))+".");}
  if(!records)keyInsights.push("No data falls within these filters. Clear or widen the selection to compare values.");
  const page=Math.max(0,Math.min(Math.max(0,Math.ceil(records/100)-1),Math.floor(Number(options.page)||0)));
  const preview=await query(c,"SELECT * FROM "+d.view+filter+" LIMIT 100 OFFSET "+page*100);
- return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,dateOrder,quality,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,keyInsights,groups,ranking,trend,preview,page};
+ return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,dateOrder,quality:scopedMissing.map(f=>({...f,present:records-f.missing})),previewFilterTargets,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,keyInsights,groups,ranking,trend,preview,page};
 }
 const field=(d,h)=>d?.headers.find(x=>safeKey(x)===h);
 const has=(d,...hs)=>hs.every(h=>field(d,h));
@@ -430,9 +456,13 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
   const datasets=[];
   for(let i=0;i<tables.length;i++){
    const d=tables[i];onProgress?.("Building full-data insights: "+d.name,75+Math.floor(i/tables.length*20),"chart");
-   const {sql,headers}=viewSQL(d,tables,links);d.displayHeaders=headers;d.view="view_"+i;await c.run("CREATE VIEW "+d.view+" AS "+sql);
+   const {sql,headers,origins}=viewSQL(d,tables,links);d.displayHeaders=headers;d.origins=origins;d.view="view_"+i;await c.run("CREATE VIEW "+d.view+" AS "+sql);
    d.profile=await profile(c,d);
-   const analysis=await aggregate(c,d);
+  }
+  for(const d of tables){
+   const headers=d.displayHeaders;
+   const analysis=await aggregate(c,d,{},null,tables,d.origins);
+   analysis.geoTargets=geoTargetsFor(d,links,new Map(tables.map(t=>[t.id,t])));
    const previewOnly=d.fullRowCount>2500||d.fullRowCount*headers.length>30000;
    const rows=previewOnly?analysis.preview:await query(c,"SELECT * FROM "+d.view);
    datasets.push({id:d.id,name:d.name,headers:d.headers,displayHeaders:headers,rows,input:d.input,blank:d.blank,duplicates:d.duplicates,missing:d.missing,fullRowCount:d.fullRowCount,serverAnalyzed:true,large:previewOnly,analysisJob:{id:jobId,token},serverAnalytics:analysis,sourceIndex:d.sourceIndex});
@@ -455,18 +485,20 @@ const CONNECTED_FILTERS=[
 const availableDimensions=d=>d.profile.dimensions.filter(h=>d.headers.includes(h));
 const selectableDimension=(d,h)=>availableDimensions(d).includes(h);
 const dimensionKind=(d,h)=>d.profile.fieldTypes.find(f=>f.name===h)?.kind;
-const dimensionExpression=(d,h,trend)=>dimensionKind(d,h)==="date"&&!/^(day|month|year|week)$/i.test(h)?"substr(cast(date_trunc("+qs(trend)+","+dateVal(qi(h),d.profile.dateOrder)+") AS VARCHAR),1,10)":"cast("+qi(h)+" AS VARCHAR)";
+const displayGroup=q=>"case when lower(trim("+q+"))='refferal' then 'Referral' else cast("+q+" as varchar) end";
+const dimensionExpression=(d,h,trend,q=qi(h))=>dimensionKind(d,h)==="date"&&!/^(day|month|year|week)$/i.test(h)?"substr(cast(date_trunc("+qs(trend)+","+dateVal(q,d.profile.dateOrder)+") AS VARCHAR),1,10)":dimensionKind(d,h)==="text"?displayGroup(q):"cast("+q+" as varchar)";
 const chooseDimension=(d,wanted)=>selectableDimension(d,wanted)?wanted:d.profile.autoDimensions.find(h=>d.headers.includes(h))||availableDimensions(d).find(h=>dimensionKind(d,h)==="date")||availableDimensions(d)[0]||"";
+const geoTargetsFor=(d,links,byId)=>links.filter(l=>l.aggregateOnly&&l.matches&&postal(l.ha)&&postal(l.hb)&&((l.a.id===d.id&&/^geolocation_/.test(safeKey(l.ha)))||(l.b.id===d.id&&/^geolocation_/.test(safeKey(l.hb))))).map(l=>l.a.id===d.id?{id:l.b.id,name:byId.get(l.b.id)?.name,own:l.ha,other:l.hb}:{id:l.a.id,name:byId.get(l.a.id)?.name,own:l.hb,other:l.ha}).filter(l=>l.name&&/^(customer|seller)_/.test(safeKey(l.other)));
 // Resolve an entire filter stack in one query scope. Each group is an OR
 // of exact values, and different groups are ANDed before propagating joins.
-async function workspaceReport(c,session,options){
+async function resolveWorkspaceScope(c,session,options={}){
  const {tables,model}=session,links=arr(session.links),byId=new Map(tables.map(d=>[d.id,d]));
  const trend=["week","month","year"].includes(options.trendGrain)?options.trendGrain:"month",limit=[5,10,20].includes(Number(options.rankCount))?Number(options.rankCount):10;
  const requested=options.filters===undefined?(options.selection?[options.selection]:[]):options.filters;
  if(!Array.isArray(requested)||requested.length>MAX_WORKSPACE_FILTERS)throw Error("Use up to "+MAX_WORKSPACE_FILTERS+" active workspace filters.");
  const dimensions=options.dimensions&&typeof options.dimensions==="object"?options.dimensions:{};
  const orders=model&&byId.get(model.orderBridge.hub.id),orderKey=orders&&field(orders,"order_id");
- const geoTargets=d=>links.filter(l=>l.aggregateOnly&&l.matches&&postal(l.ha)&&postal(l.hb)&&((l.a.id===d.id&&/^geolocation_/.test(safeKey(l.ha)))||(l.b.id===d.id&&/^geolocation_/.test(safeKey(l.hb))))).map(l=>l.a.id===d.id?{id:l.b.id,name:byId.get(l.b.id)?.name,own:l.ha,other:l.hb}:{id:l.a.id,name:byId.get(l.a.id)?.name,own:l.hb,other:l.ha}).filter(l=>l.name&&/^(customer|seller)_/.test(safeKey(l.other)));
+ const geoTargets=d=>geoTargetsFor(d,links,byId);
  const groups=new Map(),filters=[];
  for(const selection of requested){
   if(!selection||typeof selection!=="object"||typeof selection.value!=="string"||selection.value.length>500)throw Error("Invalid chart selection.");
@@ -529,6 +561,21 @@ async function workspaceReport(c,session,options){
    }
   }
  }
+ return {tables,model,orders,orderKey,filters,description,scopes,status,evidence,geoScopes,geoTargets,trend,limit,dimensions};
+}
+function workspaceScopeFor(resolved,d){
+ const status=resolved.status.get(d.id)||"all",applied=resolved.scopes.has(d.id)||resolved.geoScopes.has(d.id);
+ const evidence=resolved.evidence.get(d.id);
+ const reason={all:"All source rows",selected:"Selected groups",linked:"Verified key path",geography:"Postal comparison only",partial:"Partial verified scope",unlinked:"No verified path; unchanged",ambiguous:"Ambiguous path; unchanged"}[status];
+ return {status,applied,filters:resolved.filters,evidence,label:reason+(resolved.filters.length?" · "+resolved.description:"")};
+}
+function orderScope(resolved){
+ const {orders,orderKey,scopes,description}=resolved;
+ return orders&&scopes.has(orders.id)?{view:scopes.get(orders.id),key:orderKey,label:description+" · whole matching orders"}:null;
+}
+async function workspaceReport(c,session,options){
+ const resolved=await resolveWorkspaceScope(c,session,options);
+ const {tables,model,filters,description,scopes,status,evidence,geoScopes,geoTargets,trend,limit,dimensions}=resolved;
  const cards=[],fnum=v=>number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
  for(const d of tables){
   const view=geoScopes.get(d.id)||scopes.get(d.id)||d.table,scope=status.get(d.id)||"all";
@@ -548,16 +595,35 @@ async function workspaceReport(c,session,options){
  }
  let connected=null;
  if(model){
-  const extra=orders&&scopes.has(orders.id)?{view:scopes.get(orders.id),key:orderKey,label:description+" · whole matching orders"}:null;
+  const extra=orderScope(resolved);
   connected=await connectedReport(c,model,{trendGrain:trend,rankCount:limit===20?20:10},extra);
   connected.crossScope=filters.length?(extra?"cohort":"independent"):"all";
  }
  return {schemaVersion:26,filters,selection:filters.at(-1)||null,selectedEntity:filters.at(-1)||null,description,trendGrain:trend,rankCount:limit,cards,connected,compositeRelationships:arr(session.compositeLinks),linkedCount:cards.filter(t=>["selected","linked","partial"].includes(t.scope)).length,comparisonCount:cards.filter(t=>t.scope==="geography").length,unlinkedCount:cards.filter(t=>t.scope==="unlinked"||t.scope==="ambiguous").length};
 }
-export async function queryLargeAnalytics(session,datasetId,options){
- if(datasetId==="__workspace"){const db=await connection(session.dbPath,session.dir);try{return await workspaceReport(db.c,session,options||{});}finally{db.close();}}
- if(datasetId==="__connected"){if(!session.model)throw Error("No verified connected business model");const db=await connection(session.dbPath,session.dir);try{return await connectedReport(db.c,session.model,options);}finally{db.close();}}
- const d=session.tables.find(t=>t.id===datasetId);if(!d)throw Error("Dataset not found");
- const db=await connection(session.dbPath,session.dir);try{return await aggregate(db.c,d,options);}finally{db.close();}
+export async function queryLargeAnalytics(session,datasetId,options={}){
+ options=options||{};
+ const db=await connection(session.dbPath,session.dir);
+ try{
+  if(datasetId==="__workspace")return await workspaceReport(db.c,session,options);
+  // Re-use the same verified semijoin scopes as the workspace cards; do not
+  // filter a 100-row preview or join raw many-to-many facts.
+  const resolved=await resolveWorkspaceScope(db.c,session,options);
+  if(datasetId==="__connected"){
+   if(!session.model)throw Error("No verified connected business model");
+   const extra=orderScope(resolved),report=await connectedReport(db.c,session.model,options,extra);
+   report.crossScope=resolved.filters.length?(extra?"cohort":"independent"):"all";
+   report.workspaceFilters=resolved.filters;
+   return report;
+  }
+  const d=session.tables.find(t=>t.id===datasetId);if(!d)throw Error("Dataset not found");
+  const scoped=resolved.geoScopes.get(d.id)||resolved.scopes.get(d.id),scope=workspaceScopeFor(resolved,d);
+  const origins=d.origins||viewSQL(d,session.tables,arr(session.links)).origins;
+  if(!scoped)return {...await aggregate(db.c,d,options,scope,session.tables,origins),geoTargets:resolved.geoTargets(d)};
+  const scopedD={...d,table:scoped},view=viewSQL(scopedD,session.tables,arr(session.links));
+  // Enrich only the surviving base rows using the original unique lookup
+  // dimensions. Retain original date reference and full-row denominator.
+  await db.c.run("CREATE TEMP VIEW workspace_analytics_view AS "+view.sql);
+  return {...await aggregate(db.c,{...d,view:"workspace_analytics_view",fullView:d.view},options,scope,session.tables,view.origins),geoTargets:resolved.geoTargets(d)};
+ }finally{db.close();}
 }
-

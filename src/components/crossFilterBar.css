@@ -13,3 +13,6 @@
 .workspace-cell-filter{background:transparent;color:#bbabff;text-decoration:underline;text-decoration-style:dotted;border:0;cursor:pointer;font:inherit;padding:3px 1px;white-space:nowrap;text-align:left}
 .workspace-filter-chip button:focus-visible,.workspace-cell-filter:focus-visible{outline:2px solid #c4b5fd;outline-offset:2px}
 @media(max-width:760px){.workspace-filter-edit .report-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.workspace-filter-edit .report-form label{min-width:0}.workspace-filter-edit .report-form .btn{grid-column:1/-1}.workspace-filter-chip{max-width:100%}}
+.cross-scope-alert{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;border-color:#7c65bc;color:#e2d8ff;font-size:12px}
+.workspace-cell-filter.is-selected{background:#47367a;color:#fff;border-radius:4px;padding:3px 5px}
+.interactive-chart .is-unselectable{cursor:not-allowed;opacity:.6}
