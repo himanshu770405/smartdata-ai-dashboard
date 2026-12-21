@@ -246,12 +246,18 @@ async function profile(c,d){
  const dimensions=fieldTypes.filter(f=>["text","identifier","date"].includes(f.kind)&&!/comment|note|description|address|email/i.test(f.name)).map(f=>f.name);
  const autoDimensions=dimensions.filter(h=>fieldTypes.find(f=>f.name===h)?.kind==="text");
  autoDimensions.sort((a,b)=>Number(isLabel(b))-Number(isLabel(a)));
- const dateColumn=fieldTypes.find(f=>f.kind==="date"&&/purchase.*(time|date)|order.*(purchase|created)/i.test(f.name))?.name||fieldTypes.find(f=>f.kind==="date"&&!/^(year|month|week|day)$/i.test(f.name))?.name||"";
- const dateOrder=await inferDateOrder(c,d.view,dateColumn);
- return {quality,metrics,dimensions,autoDimensions,dateColumn,dateOrder,fieldTypes};
+ const dateFields=fieldTypes.filter(f=>f.kind==="date"&&!/^(year|month|week|day)$/i.test(f.name));
+ const dateColumn=dateFields.find(f=>!/cancel|expir|end|birth|dob/i.test(f.name)&&/purchase|transaction|subscription.*(start|date)|order.*(date|created)|join|created|signup|registration/i.test(f.name))?.name||dateFields.find(f=>!/dob|birth/i.test(f.name))?.name||dateFields[0]?.name||"";
+ const dateOrders={};
+ for(const f of dateFields)dateOrders[f.name]=await inferDateOrder(c,d.view,f.name);
+ const dateOrder=dateOrders[dateColumn]||"dmy";
+ return {quality,metrics,dimensions,autoDimensions,dateColumn,dateOrder,dateOrders,fieldTypes};
 }
 async function aggregate(c,d,options={},workspace=null,tables=[d],origins=null){
- const {metrics,dimensions,autoDimensions,dateColumn,dateOrder,quality,fieldTypes}=d.profile;
+ const {metrics,dimensions,autoDimensions,quality,fieldTypes}=d.profile;
+ const dateColumns=fieldTypes.filter(f=>f.kind==="date"&&!/^(year|month|week|day)$/i.test(f.name)).map(f=>f.name);
+ const dateColumn=dateColumns.includes(options.dateColumn)?options.dateColumn:d.profile.dateColumn;
+ const dateOrder=d.profile.dateOrders?.[dateColumn]||(dateColumn===d.profile.dateColumn?d.profile.dateOrder:await inferDateOrder(c,d.fullView||d.view,dateColumn));
  const fallback=fieldTypes.find(f=>f.kind==="additive")||fieldTypes.find(f=>["nonadditive","numeric"].includes(f.kind));
  const field=options.metric==="__count"?null:fieldTypes.find(f=>f.name===options.metric)||(options.metric?null:fallback);
  const metric=field?.name||"",isNumeric=!!field&&["coordinate","nonadditive","additive","numeric"].includes(field.kind);
@@ -301,7 +307,7 @@ async function aggregate(c,d,options={},workspace=null,tables=[d],origins=null){
  if(dateColumn){
   const origin=sourceFor(dateColumn),date=dateVal(qi(dateColumn),dateOrder),f=filter?(filter+" AND "):" WHERE ";
   // The displayed trend must use exactly the calendar grouping the target will resolve.
-  const target=origin&&dimensionKind(origin.source,origin.column)==="date"&&(!/^(day|month|year|week)$/i.test(origin.column))&&origin.source.profile.dateOrder===dateOrder?targetFor(dateColumn,trendGrain):null;
+  const target=origin&&dimensionKind(origin.source,origin.column)==="date"&&(!/^(day|month|year|week)$/i.test(origin.column))&&(origin.source.profile.dateOrders?.[origin.column]||origin.source.profile.dateOrder)===dateOrder?targetFor(dateColumn,trendGrain):null;
   const data=await query(c,"SELECT cast(date_trunc("+qs(trendGrain)+","+date+") as varchar) label,"+expression+" val,count(*) OVER() group_count FROM "+d.view+f+date+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 24");data.reverse();
   trend={labels:data.map(x=>String(x.label).slice(0,10)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel,filterTarget:target};
  }
@@ -320,6 +326,35 @@ async function aggregate(c,d,options={},workspace=null,tables=[d],origins=null){
   oppositeRanking={column,labels:data.map(x=>x.label==null?"(blank)":String(x.label)),values:data.map(x=>number(x.val)),groupCount:number(data[0]?.group_count),aggregationLabel,filterTarget:target,selectable:data.map(x=>!!target&&x.label!=null&&String(x.label).length<=500),rankMode:mode==="ASC"?"top":"bottom"};
  }
  const smartReport={domain:reportDomain(fieldTypes),metrics:reportMetrics,comparisonTrend,oppositeRanking};
+ let highlight;
+ if(options.highlightContext===true){
+  const baseline=d.fullView||d.view;
+  // Hold local report settings constant; compare full source with the verified workspace selection.
+  const compare=async({column,label,expr=expression,whereSql=filter,order=mode,maxRows=100,chartLimit=limit,meta={},temporal=false})=>{
+   const orderSQL=temporal?"label DESC":"value "+order+",label";
+   const groupSQL=view=>"SELECT "+label+" AS label,"+expr+" AS value,count(*) AS n FROM "+view+whereSql+" GROUP BY 1";
+   const data=await query(c,"WITH b AS ("+groupSQL(baseline)+"), s AS ("+groupSQL(d.view)+"), br AS (SELECT *,row_number() OVER (ORDER BY "+orderSQL+") AS r,count(*) OVER() AS groups FROM b), sr AS (SELECT *,row_number() OVER (ORDER BY "+orderSQL+") AS r FROM s) SELECT br.label,br.value baseline_value,sr.value selected_value,coalesce(sr.n,0) matching_rows,br.groups,br.r,sr.r selected_rank FROM br LEFT JOIN sr ON br.label IS NOT DISTINCT FROM sr.label WHERE br.r <= "+maxRows+" OR sr.r <= "+chartLimit+" ORDER BY br.r "+(temporal?"DESC":"ASC"));
+   return {column,labels:data.map(x=>x.label==null?"(blank)":String(x.label)),values:data.map(x=>scalar(x.baseline_value)),selectedValues:data.map(x=>scalar(x.selected_value)),matchingRows:data.map(x=>number(x.matching_rows)),chartIndices:data.flatMap((x,i)=>number(x.r)<=chartLimit||(x.selected_rank!=null&&number(x.selected_rank)<=chartLimit)?[i]:[]),groupCount:number(data[0]?.groups),...meta,selectable:data.map(x=>!!meta.filterTarget&&x.label!=null&&String(x.label).length<=500)};
+  };
+  const compareGroup=(g,order=mode)=>{const column=g.column,origin=sourceFor(column);return compare({column,label:origin?dimensionExpression(origin.source,origin.column,trendGrain,qi(column)):displayGroup(qi(column)),order,meta:{aggregationLabel,filterTarget:targetFor(column,trendGrain),rankMode:order==="ASC"?"bottom":"top"}});};
+  const allGroups=[];
+  for(const g of groups)allGroups.push(await compareGroup(g));
+  const allRanking=allGroups.find(g=>g.column===ranking.column)||allGroups[0]||null;
+  const allOpposite=allRanking&&allRanking.groupCount>1?await compareGroup(allRanking,mode==="ASC"?"DESC":"ASC"):null;
+  let allTrend=null,allComparison=null;
+  if(dateColumn){
+   const date=dateVal(qi(dateColumn),dateOrder),whereSql=filter+(filter?" AND ":" WHERE ")+date+" IS NOT NULL",label="substr(cast(date_trunc("+qs(trendGrain)+","+date+") AS VARCHAR),1,10)";
+   allTrend=await compare({column:dateColumn,label,whereSql,temporal:true,maxRows:24,chartLimit:24,meta:{aggregationLabel,filterTarget:trend.filterTarget}});
+   if(extraMeasure)allComparison=await compare({column:extraMeasure.name,label,whereSql,temporal:true,maxRows:24,chartLimit:24,expr:extraMeasure.aggregation+"("+numeric(qi(extraMeasure.name))+")",meta:{aggregationLabel:extraMeasure.aggregationLabel,filterTarget:trend.filterTarget}});
+  }
+  const baselineRecords=await count(c,"SELECT count(*) n FROM "+baseline+filter);
+  const contextPage=Math.max(0,Math.min(Math.max(0,Math.ceil(baselineRecords/100)-1),Math.floor(Number(options.contextPage)||0)));
+  const keys=d.headers.map(qi),orderBy=keys.join(",");
+  let marker="__smartdata_matching";while(d.displayHeaders.some(h=>h.toLowerCase()===marker.toLowerCase()))marker+="_";
+  const pageQuery="SELECT * FROM "+baseline+filter+" ORDER BY "+orderBy+" LIMIT 100 OFFSET "+contextPage*100;
+  const allRows=baseline===d.view?(await query(c,pageQuery)).map(row=>({row,matching:true})):(await query(c,"WITH b AS ("+pageQuery+"), s AS (SELECT "+orderBy+" FROM "+d.view+filter+") SELECT b.*, EXISTS(SELECT 1 FROM s WHERE "+keys.map(k=>"s."+k+" IS NOT DISTINCT FROM b."+k).join(" AND ")+") AS "+qi(marker)+" FROM b ORDER BY "+keys.map(k=>"b."+k).join(","))).map(r=>{const matching=!!r[marker];delete r[marker];return {row:r,matching};});
+  highlight={version:1,baselineRecords,groups:allGroups,ranking:allRanking,oppositeRanking:allOpposite,trend:allTrend,comparisonTrend:allComparison,rows:allRows,page:contextPage};
+ }
  const previewFilterTargets=Object.fromEntries(d.displayHeaders.flatMap(h=>{const origin=sourceFor(h);return origin&&dimensionKind(origin.source,origin.column)!=="date"?[[h,targetFor(h,"month")]]:[];}));
  const fnum=v=>number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
  const keyInsights=[fnum(records)+" clean records "+(scope.filtered?"match the applicable filters":"are in this dataset")+(scope.filtered?" out of "+fnum(d.fullRowCount)+".":".")];
@@ -335,7 +370,7 @@ async function aggregate(c,d,options={},workspace=null,tables=[d],origins=null){
  if(!records)keyInsights.push("No data falls within these filters. Clear or widen the selection to compare values.");
  const page=Math.max(0,Math.min(Math.max(0,Math.ceil(records/100)-1),Math.floor(Number(options.page)||0)));
  const preview=await query(c,"SELECT * FROM "+d.view+filter+" LIMIT 100 OFFSET "+page*100);
- return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,dateOrder,quality:scopedMissing.map(f=>({...f,present:records-f.missing})),previewFilterTargets,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,keyInsights,groups,ranking,trend,preview,page,smartReport};
+ return {schemaVersion:25,metric,metrics,fieldTypes,dimensions,dateColumn,dateColumns,dateOrder,quality:scopedMissing.map(f=>({...f,present:records-f.missing})),previewFilterTargets,records,total:scalar(total.total),aggregation,aggregationLabel,correction,scope,statistics,keyInsights,groups,ranking,trend,preview,page,smartReport,...(highlight?{highlight}:{})};
 }
 const field=(d,h)=>d?.headers.find(x=>safeKey(x)===h);
 const has=(d,...hs)=>hs.every(h=>field(d,h));
@@ -404,8 +439,24 @@ async function connectedReport(c,m,options={},crossScope=null){
  const kpiOps={"Orders":"Record count","Item sales":"Sum of item sales","Line items":"Sum of matched line-item counts","Customers":"Distinct customer IDs","Avg. item sales per order with items":"Average of orders with items","Freight total":"Sum of matched freight","Recorded payments":"Sum of recorded payments","Average review score":"Average of scored reviews","Average delivery days":"Average of valid delivered orders","Late deliveries (%)":"Percentage of deliveries with known estimated dates"};
  for(const k of kpis){k.aggregationLabel=kpiOps[k.label]||"Computed metric";k.scope=scopeLabel;}
  const charts=[],limit=Number(options.rankCount)===20?20:10,mode=options.rankMode==="bottom"?"ASC":"DESC";
- const chart=async(title,table,col,measure,extra="")=>{const grainNote=table==="connected_lines"?"Matched line items":table==="connected_payments"?"Matched payment records":"Connected orders";const matched=table==="connected_orders"?"":" AND EXISTS(SELECT 1 FROM connected_order_core o WHERE o.order_key="+table+".order_key)";const rs=await query(c,"SELECT cast("+col+" AS VARCHAR) label,"+measure+" val,count(*) OVER() group_count FROM "+table+and+col+" IS NOT NULL "+matched+" "+extra+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+mode+",label LIMIT "+limit);if(rs.length)charts.push({title,filterId:CONNECTED_FILTERS.find(f=>f.title===title)?.id,labels:rs.map(x=>String(x.label)),values:rs.map(x=>number(x.val)),aggregationLabel:measure.startsWith("count")?"Record count":measure.includes("payment")?"Sum of recorded payments":"Sum of item sales",scope:scopeLabel+" · "+grainNote+" · non-empty group values · "+(mode==="ASC"?"Bottom ":"Top ")+Math.min(limit,number(rs[0].group_count))+" / "+number(rs[0].group_count)+" groups",groupCount:number(rs[0].group_count)})};
- const tr=await query(c,"SELECT cast(date_trunc("+qs(trend)+",order_date) AS VARCHAR) label,sum(item_sales) val,count(*) OVER() group_count FROM connected_orders"+and+"order_date IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 36");tr.reverse();if(tr.length)charts.push({title:"Item sales trend",filterId:"trend",labels:tr.map(x=>String(x.label).slice(0,10)),values:tr.map(x=>number(x.val)),trend:true,aggregationLabel:"Sum of item sales per "+trend,scope:scopeLabel+" · dated orders · latest "+tr.length+" / "+number(tr[0].group_count)+" periods"});
+ const baseClauses=crossScope?clauses.slice(1):clauses;
+ const baseAnd=baseClauses.length?" WHERE "+baseClauses.join(" AND ")+" AND ":" WHERE ";
+ const comparison=async(column,table,label,measure,suffix,aggregationLabel,isTrend=false)=>{
+  if(!crossScope)return undefined;
+  const rank=isTrend?"label DESC":"value "+mode+",label",top=isTrend?36:limit,max=isTrend?36:100;
+  const sql=w=>"SELECT "+label+" label,"+measure+" value,count(*) n FROM "+table+w+suffix+" GROUP BY 1";
+  const rows=await query(c,"WITH b AS ("+sql(baseAnd)+"), s AS ("+sql(and)+"), br AS (SELECT *,row_number() OVER(ORDER BY "+rank+") r,count(*) OVER() groups FROM b), sr AS (SELECT *,row_number() OVER(ORDER BY "+rank+") r FROM s) SELECT br.label,br.value baseline,sr.value selected,coalesce(sr.n,0) matching_rows,br.groups,br.r,sr.r selected_rank FROM br LEFT JOIN sr ON br.label IS NOT DISTINCT FROM sr.label WHERE br.r <= "+max+" OR sr.r <= "+top+" ORDER BY br.r "+(isTrend?"DESC":"ASC"));
+  return {column,labels:rows.map(x=>String(x.label)),values:rows.map(x=>x.baseline==null?null:number(x.baseline)),selectedValues:rows.map(x=>x.selected==null?null:number(x.selected)),matchingRows:rows.map(x=>number(x.matching_rows)),chartIndices:rows.flatMap((x,i)=>number(x.r)<=top||(x.selected_rank!=null&&number(x.selected_rank)<=top)?[i]:[]),groupCount:number(rows[0]?.groups),aggregationLabel};
+ };
+ const chart=async(title,table,col,measure,extra="")=>{
+  const grainNote=table==="connected_lines"?"Matched line items":table==="connected_payments"?"Matched payment records":"Connected orders";
+  const matched=table==="connected_orders"?"":" AND EXISTS(SELECT 1 FROM connected_order_core o WHERE o.order_key="+table+".order_key)";
+  const suffix=col+" IS NOT NULL "+matched+" "+extra,aggregationLabel=measure.startsWith("count")?"Record count":measure.includes("payment")?"Sum of recorded payments":"Sum of item sales";
+  const rs=await query(c,"SELECT cast("+col+" AS VARCHAR) label,"+measure+" val,count(*) OVER() group_count FROM "+table+and+suffix+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+mode+",label LIMIT "+limit);
+  const highlight=await comparison(col,table,"cast("+col+" AS VARCHAR)",measure,suffix,aggregationLabel);
+  if(rs.length||highlight?.labels.length)charts.push({title,filterId:CONNECTED_FILTERS.find(f=>f.title===title)?.id,labels:rs.map(x=>String(x.label)),values:rs.map(x=>number(x.val)),aggregationLabel,scope:scopeLabel+" · "+grainNote+" · non-empty group values · "+(mode==="ASC"?"Bottom ":"Top ")+Math.min(limit,number(rs[0]?.group_count))+" / "+number(rs[0]?.group_count)+" groups",groupCount:number(rs[0]?.group_count),...(highlight?{highlight}:{})});
+ };
+ const tr=await query(c,"SELECT cast(date_trunc("+qs(trend)+",order_date) AS VARCHAR) label,sum(item_sales) val,count(*) OVER() group_count FROM connected_orders"+and+"order_date IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 36");tr.reverse();const trendHighlight=await comparison("order_date","connected_orders","substr(cast(date_trunc("+qs(trend)+",order_date) AS VARCHAR),1,10)","sum(item_sales)","order_date IS NOT NULL","Sum of item sales per "+trend,true);if(tr.length||trendHighlight?.labels.length)charts.push({title:"Item sales trend",filterId:"trend",labels:tr.map(x=>String(x.label).slice(0,10)),values:tr.map(x=>number(x.val)),trend:true,aggregationLabel:"Sum of item sales per "+trend,scope:scopeLabel+" · dated orders · latest "+tr.length+" / "+number(tr[0]?.group_count)+" periods",...(trendHighlight?{highlight:trendHighlight}:{})});
  await chart("Item sales by product category","connected_lines","category","sum(item_sales)");
  await chart("Item sales by customer state","connected_orders","customer_state","sum(item_sales)");
  await chart("Orders by status","connected_orders","order_status","count(*)");
@@ -504,7 +555,7 @@ const availableDimensions=d=>d.profile.dimensions.filter(h=>d.headers.includes(h
 const selectableDimension=(d,h)=>availableDimensions(d).includes(h);
 const dimensionKind=(d,h)=>d.profile.fieldTypes.find(f=>f.name===h)?.kind;
 const displayGroup=q=>"case when lower(trim("+q+"))='refferal' then 'Referral' else cast("+q+" as varchar) end";
-const dimensionExpression=(d,h,trend,q=qi(h))=>dimensionKind(d,h)==="date"&&!/^(day|month|year|week)$/i.test(h)?"substr(cast(date_trunc("+qs(trend)+","+dateVal(q,d.profile.dateOrder)+") AS VARCHAR),1,10)":dimensionKind(d,h)==="text"?displayGroup(q):"cast("+q+" as varchar)";
+const dimensionExpression=(d,h,trend,q=qi(h))=>dimensionKind(d,h)==="date"&&!/^(day|month|year|week)$/i.test(h)?"substr(cast(date_trunc("+qs(trend)+","+dateVal(q,d.profile.dateOrders?.[h]||d.profile.dateOrder)+") AS VARCHAR),1,10)":dimensionKind(d,h)==="text"?displayGroup(q):"cast("+q+" as varchar)";
 const chooseDimension=(d,wanted)=>selectableDimension(d,wanted)?wanted:d.profile.autoDimensions.find(h=>d.headers.includes(h))||availableDimensions(d).find(h=>dimensionKind(d,h)==="date")||availableDimensions(d)[0]||"";
 const geoTargetsFor=(d,links,byId)=>links.filter(l=>l.aggregateOnly&&l.matches&&postal(l.ha)&&postal(l.hb)&&((l.a.id===d.id&&/^geolocation_/.test(safeKey(l.ha)))||(l.b.id===d.id&&/^geolocation_/.test(safeKey(l.hb))))).map(l=>l.a.id===d.id?{id:l.b.id,name:byId.get(l.b.id)?.name,own:l.ha,other:l.hb}:{id:l.a.id,name:byId.get(l.a.id)?.name,own:l.hb,other:l.ha}).filter(l=>l.name&&/^(customer|seller)_/.test(safeKey(l.other)));
 // Resolve an entire filter stack in one query scope. Each group is an OR
