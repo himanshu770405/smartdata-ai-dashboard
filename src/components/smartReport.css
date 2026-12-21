@@ -31,3 +31,5 @@
 @container(min-width:1000px){.smart-wide{grid-column:span 4}}
 @container(max-width:650px){.smart-report-grid{grid-template-columns:minmax(0,1fr)}.smart-wide{grid-column:1}.smart-report-board .executive-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.smart-quick-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.smart-quick-filters label{min-width:0}}
 @media print{.smart-quick-filters,.smart-report-grid .chart-selection{display:none!important}.smart-report-grid{display:block}.smart-wide{break-inside:avoid;margin:0 0 8px}}
+.smart-report-board .smart-focus{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;border:1px solid #315a68;border-left:3px solid #59b8b0;padding:10px 12px;background:#122738;border-radius:9px;min-width:0}
+.smart-focus>div{flex:1 1 200px;min-width:0}.smart-focus strong{color:#d4f0ed;font-size:13px}.smart-focus small{display:block;color:#abc3cf;font-size:11px;line-height:1.45;overflow-wrap:anywhere;margin-top:4px}.smart-focus-chips{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}.smart-focus-chips .chip{max-width:100%;white-space:normal;overflow-wrap:anywhere;margin:0}
