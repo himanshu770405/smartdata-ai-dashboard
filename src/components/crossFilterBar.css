@@ -1,0 +1,15 @@
+.workspace-filter-bar{margin-bottom:12px;display:grid;gap:8px;min-width:0}
+.workspace-filter-title{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.workspace-filter-title small{display:block;color:#9cadc8;font-size:11px;margin-top:3px}
+.workspace-filter-title .btn{flex-shrink:0}
+.workspace-filter-chips{display:flex;flex-wrap:wrap;gap:6px}
+.workspace-filter-chip{display:flex;align-items:center;gap:6px;max-width:100%;min-width:0;background:#282145;color:#eee7ff;border:1px solid #615195;border-radius:8px;padding:4px 6px 4px 9px;font-size:11px}
+.workspace-filter-chip span{min-width:0;overflow-wrap:anywhere}
+.workspace-filter-chip button{border:0;background:#443660;color:#fff;border-radius:5px;min-width:32px;min-height:32px;cursor:pointer;font-size:18px}
+.workspace-filter-chip button:disabled,.workspace-cell-filter:disabled{opacity:.5;cursor:not-allowed}
+.workspace-filter-edit summary{cursor:pointer;color:#c4b5fd;font-size:12px;margin-bottom:6px}
+.workspace-filter-edit .report-form{margin:8px 0}
+.workspace-filter-bar p{margin:0}
+.workspace-cell-filter{background:transparent;color:#bbabff;text-decoration:underline;text-decoration-style:dotted;border:0;cursor:pointer;font:inherit;padding:3px 1px;white-space:nowrap;text-align:left}
+.workspace-filter-chip button:focus-visible,.workspace-cell-filter:focus-visible{outline:2px solid #c4b5fd;outline-offset:2px}
+@media(max-width:760px){.workspace-filter-edit .report-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.workspace-filter-edit .report-form label{min-width:0}.workspace-filter-edit .report-form .btn{grid-column:1/-1}.workspace-filter-chip{max-width:100%}}

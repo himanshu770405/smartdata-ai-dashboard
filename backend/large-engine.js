@@ -1,3 +1,4 @@
+import {MAX_WORKSPACE_FILTERS,verifiedGraph,resolveWorkspaceRows,discoverCompositeLinks} from "./cross-filter-engine.js";
 import { DuckDBInstance } from "@duckdb/node-api";
 import yauzl from "yauzl";
 import { readSevenZip } from "./archive-7z.js";
@@ -415,6 +416,7 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
   if(!tables.length)return {datasets:[],relationships:[],errors,warnings,files:responseFiles,session:null};
   onProgress?.("Matching all cleaned tables on server",65,"match");
   const {links,warning}=await discover(c,tables,onProgress);if(warning)warnings.push(warning);
+  let compositeLinks=[];try{compositeLinks=await discoverCompositeLinks(c,tables,links,{qi,normalized,query,isId,postal,safeKey});}catch{warnings.push("Compound-key candidates could not be verified; existing single-key analysis remains available.");}
   let model=null,connected=null;try{onProgress?.("Building connected multi-table business model",72,"match");model=await buildConnected(c,tables,links);if(model){
    connected=await connectedReport(c,model);
    // Only advertise a bridge after the verified commerce model successfully
@@ -436,7 +438,7 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
    datasets.push({id:d.id,name:d.name,headers:d.headers,displayHeaders:headers,rows,input:d.input,blank:d.blank,duplicates:d.duplicates,missing:d.missing,fullRowCount:d.fullRowCount,serverAnalyzed:true,large:previewOnly,analysisJob:{id:jobId,token},serverAnalytics:analysis,sourceIndex:d.sourceIndex});
   }
   if(connected&&datasets.length)datasets[0].connectedReport=connected;
-  return {datasets,relationships:links,files:responseFiles,errors,warnings,connectedReport:connected,session:{dbPath,dir,tables,model,links}};
+  return {datasets,relationships:links,files:responseFiles,errors,warnings,connectedReport:connected,session:{dbPath,dir,tables,model,links,compositeLinks}};
  }finally{db.close();}
 }
 // The only SQL identifiers used by commerce chart selections are fixed server-owned definitions.
@@ -455,62 +457,62 @@ const selectableDimension=(d,h)=>availableDimensions(d).includes(h);
 const dimensionKind=(d,h)=>d.profile.fieldTypes.find(f=>f.name===h)?.kind;
 const dimensionExpression=(d,h,trend)=>dimensionKind(d,h)==="date"&&!/^(day|month|year|week)$/i.test(h)?"substr(cast(date_trunc("+qs(trend)+","+dateVal(qi(h),d.profile.dateOrder)+") AS VARCHAR),1,10)":"cast("+qi(h)+" AS VARCHAR)";
 const chooseDimension=(d,wanted)=>selectableDimension(d,wanted)?wanted:d.profile.autoDimensions.find(h=>d.headers.includes(h))||availableDimensions(d).find(h=>dimensionKind(d,h)==="date")||availableDimensions(d)[0]||"";
-// Breadth-first propagation using only verified lookup keys. Equal-length competing paths
-// are not arbitrarily chosen. A semi-join can never multiply a target's original rows.
+// Resolve an entire filter stack in one query scope. Each group is an OR
+// of exact values, and different groups are ANDed before propagating joins.
 async function workspaceReport(c,session,options){
  const {tables,model}=session,links=arr(session.links),byId=new Map(tables.map(d=>[d.id,d]));
  const trend=["week","month","year"].includes(options.trendGrain)?options.trendGrain:"month",limit=[5,10,20].includes(Number(options.rankCount))?Number(options.rankCount):10;
- const requested=options.selection,selection=requested&&typeof requested==="object"?requested:null;
+ const requested=options.filters===undefined?(options.selection?[options.selection]:[]):options.filters;
+ if(!Array.isArray(requested)||requested.length>MAX_WORKSPACE_FILTERS)throw Error("Use up to "+MAX_WORKSPACE_FILTERS+" active workspace filters.");
  const dimensions=options.dimensions&&typeof options.dimensions==="object"?options.dimensions:{};
- let seed=null,seedPredicate="",description="",appliedSelection=null;
  const orders=model&&byId.get(model.orderBridge.hub.id),orderKey=orders&&field(orders,"order_id");
- if(selection){
-  if(typeof selection.value!=="string"||selection.value.length>500)throw Error("Invalid chart selection.");
+ const geoTargets=d=>links.filter(l=>l.aggregateOnly&&l.matches&&postal(l.ha)&&postal(l.hb)&&((l.a.id===d.id&&/^geolocation_/.test(safeKey(l.ha)))||(l.b.id===d.id&&/^geolocation_/.test(safeKey(l.hb))))).map(l=>l.a.id===d.id?{id:l.b.id,name:byId.get(l.b.id)?.name,own:l.ha,other:l.hb}:{id:l.a.id,name:byId.get(l.a.id)?.name,own:l.hb,other:l.ha}).filter(l=>l.name&&/^(customer|seller)_/.test(safeKey(l.other)));
+ const groups=new Map(),filters=[];
+ for(const selection of requested){
+  if(!selection||typeof selection!=="object"||typeof selection.value!=="string"||selection.value.length>500)throw Error("Invalid chart selection.");
+  const requestedPeriod=["week","month","year"].includes(selection.period)?selection.period:trend;
+  let seed,expr,def,geoTarget,period,baseLabel,normalizedFilter;
   if(selection.kind==="commerce"){
-   const def=CONNECTED_FILTERS.find(f=>f.id===selection.filterId);
+   def=CONNECTED_FILTERS.find(f=>f.id===selection.filterId);
    if(!orders||!def||(def.id==="payment"&&!model.hasPayments))throw Error("No verified order cohort for this selection.");
-   const period=["week","month","year"].includes(selection.period)?selection.period:trend;
-   const expr=def.period?"substr(cast(date_trunc("+qs(period)+","+qi(def.column)+") AS VARCHAR),1,10)":qi(def.column);
-   seed=orders;seedPredicate=normalized(qi(orderKey))+" IN (SELECT order_key FROM "+def.table+" WHERE "+expr+"="+qs(selection.value)+")";
-   description=def.title+" = "+selection.value+" (whole matching orders)";
-   appliedSelection={kind:"commerce",filterId:def.id,value:selection.value,period};
+   period=def.period?requestedPeriod:"month";
+   expr=def.period?"substr(cast(date_trunc("+qs(period)+","+qi(def.column)+") AS VARCHAR),1,10)":qi(def.column);
+   seed=orders;baseLabel=def.title+(def.period?" ("+period+")":"");
+   normalizedFilter={kind:"commerce",filterId:def.id,value:selection.value,period};
   }else if(selection.kind==="table"){
    seed=byId.get(selection.tableId);
    if(!seed||!selectableDimension(seed,selection.column))throw Error("Invalid source table or group field.");
-   const period=["week","month","year"].includes(selection.period)?selection.period:trend;
-   seedPredicate=dimensionExpression(seed,selection.column,period)+"="+qs(selection.value);
-   description=seed.name.split(" / ").at(-1)+" · "+selection.column+" = "+selection.value;
-   appliedSelection={kind:"table",tableId:seed.id,column:selection.column,value:selection.value,period};
+   period=dimensionKind(seed,selection.column)==="date"?requestedPeriod:"month";
+   expr=dimensionExpression(seed,selection.column,period);
+   if(selection.postalTargetId){const choices=geoTargets(seed).filter(x=>x.id===selection.postalTargetId);if(choices.length!==1)throw Error("Choose a verified, unambiguous customer or seller postal role.");geoTarget=choices[0];}
+   baseLabel=seed.name.split(" / ").at(-1)+" · "+selection.column+(geoTarget?" → "+geoTarget.name.split(" / ").at(-1)+" postal cohort":"");
+   normalizedFilter={kind:"table",tableId:seed.id,column:selection.column,value:selection.value,period,...(geoTarget?{postalTargetId:geoTarget.id}:{})};
   }else throw Error("Invalid chart selection.");
+  const groupKey=JSON.stringify([normalizedFilter.kind,normalizedFilter.tableId||"",normalizedFilter.column||normalizedFilter.filterId,period,normalizedFilter.postalTargetId||""]);
+  const g=groups.get(groupKey)||{seed,expr,def,geoTarget,baseLabel,values:[]};
+  if(g.values.includes(selection.value))continue;
+  g.values.push(selection.value);groups.set(groupKey,g);
+  filters.push({...normalizedFilter,label:baseLabel+" = "+selection.value,groupKey});
  }
- const graph=new Map(tables.map(t=>[t.id,[]]));
- for(const l of links){
-  if(!l.qualified||l.aggregateOnly||postal(l.ha)||postal(l.hb)||!byId.has(l.a.id)||!byId.has(l.b.id)||!byId.get(l.a.id).headers.includes(l.ha)||!byId.get(l.b.id).headers.includes(l.hb))continue;
-  graph.get(l.a.id).push({to:l.b.id,fromKey:l.ha,toKey:l.hb});
-  graph.get(l.b.id).push({to:l.a.id,fromKey:l.hb,toKey:l.ha});
- }
- const scopes=new Map(),distance=new Map(),paths=new Map(),parents=new Map(),queue=[];
- if(seed){
-  distance.set(seed.id,0);paths.set(seed.id,1);queue.push(seed.id);
-  for(let i=0;i<queue.length;i++){const id=queue[i],depth=distance.get(id);for(const edge of graph.get(id)){
-   if(!distance.has(edge.to)){distance.set(edge.to,depth+1);paths.set(edge.to,paths.get(id));parents.set(edge.to,{from:id,...edge});queue.push(edge.to);}
-   else if(distance.get(edge.to)===depth+1)paths.set(edge.to,Math.min(2,paths.get(edge.to)+paths.get(id)));
-  }}
-  for(const id of queue){
-   const d=byId.get(id),view="workspace_scope_"+tables.indexOf(d),parent=parents.get(id);
-   if(paths.get(id)!==1||parent&&!scopes.has(parent.from))continue;
-   const predicate=id===seed.id?seedPredicate:normalized("x."+qi(parent.toKey))+" IN (SELECT "+normalized(qi(parent.fromKey))+" FROM "+scopes.get(parent.from)+" WHERE "+qi(parent.fromKey)+" IS NOT NULL)";
-   await c.run("CREATE TEMP VIEW "+view+" AS SELECT x.* FROM "+d.table+" x WHERE "+predicate);
-   scopes.set(id,view);
+ const seeds=[],commercePredicates=new Map();
+ for(const g of groups.values()){
+  const predicate=g.expr+" IN ("+g.values.map(qs).join(",")+")";
+  if(g.def){const prior=commercePredicates.get(g.def.table)||[];prior.push(predicate);commercePredicates.set(g.def.table,prior);}else seeds.push({tableId:g.seed.id,predicate});
+  if(g.geoTarget){
+   seeds.push({tableId:g.geoTarget.id,predicate:normalized(qi(g.geoTarget.other))+" IN (SELECT "+normalized(qi(g.geoTarget.own))+" FROM "+g.seed.table+" WHERE "+predicate+" AND "+qi(g.geoTarget.own)+" IS NOT NULL)"});
   }
  }
- // Geographic comparisons use only selected postal values. They never feed back
- // into identity paths or create new order cohorts. Union prefixes from linked
- // sources, preserving the geographic table's original row grain.
+ for(const [table,predicates] of commercePredicates)seeds.push({tableId:orders.id,predicate:normalized(qi(orderKey))+" IN (SELECT order_key FROM "+table+" WHERE "+predicates.map(x=>"("+x+")").join(" AND ")+")"});
+ const description=[...groups.values()].map(g=>g.baseLabel+" = "+g.values.join(" OR ")).join(" · AND · ");
+ const graph=verifiedGraph(tables,links.filter(l=>!postal(l.ha)&&!postal(l.hb)),arr(session.compositeLinks));
+ const {scopes,status,evidence}=await resolveWorkspaceRows(c,{tables,graph,seeds,qi,normalized});
+ // Geography is a comparison by default, never an inferred identity join.
+ // Explicit postal cohort roles above seed only the chosen dimension.
  const geoScopes=new Map();
- if(seed){
+ if(filters.length){
   for(const d of tables){
-   if(scopes.has(d.id)||distance.has(d.id))continue;
+   const geographicSource=d.headers.some(h=>/^geolocation_/.test(safeKey(h)));
+   if((scopes.has(d.id)&&!geographicSource)||status.get(d.id)==="ambiguous")continue;
    const comparisons=[];
    for(const l of links){
     if(!l.aggregateOnly||!l.matches||!postal(l.ha)||!postal(l.hb))continue;
@@ -522,14 +524,14 @@ async function workspaceReport(c,session,options){
    }
    if(comparisons.length){
     const view="workspace_geo_"+tables.indexOf(d);
-    await c.run("CREATE TEMP VIEW "+view+" AS SELECT x.* FROM "+d.table+" x WHERE "+comparisons.join(" OR "));
-    geoScopes.set(d.id,view);
+    await c.run("CREATE TEMP VIEW "+view+" AS SELECT x.* FROM "+(scopes.get(d.id)||d.table)+" x WHERE "+comparisons.join(" OR "));
+    geoScopes.set(d.id,view);if(!scopes.has(d.id))status.set(d.id,"geography");
    }
   }
  }
  const cards=[],fnum=v=>number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
  for(const d of tables){
-  const view=scopes.get(d.id)||geoScopes.get(d.id)||d.table,scope=seed?(scopes.has(d.id)?(d===seed?"selected":"linked"):geoScopes.has(d.id)?"geography":distance.has(d.id)?"ambiguous":"unlinked"):"all";
+  const view=geoScopes.get(d.id)||scopes.get(d.id)||d.table,scope=status.get(d.id)||"all";
   const dimension=chooseDimension(d,dimensions[d.id]),field=d.profile.fieldTypes.find(f=>d.headers.includes(f.name)&&f.kind==="additive")||d.profile.fieldTypes.find(f=>d.headers.includes(f.name)&&["nonadditive","numeric"].includes(f.kind));
   const metric=field?.name||"",operation=field?.defaultAggregation||"rows",expression=field?operation+"("+numeric(qi(metric))+")":"count(*)",aggregationLabel=field?AGG_LABELS[operation]+" · "+metric:"Record count";
   const r=(await query(c,"SELECT count(*) n,"+expression+" val FROM "+view))[0],records=number(r.n),value=r.val==null?null:number(r.val);
@@ -541,16 +543,16 @@ async function workspaceReport(c,session,options){
    chart.selectable=rs.map(x=>String(x.label).length<=500);
   }
   const headers=d.headers.slice(0,12),preview=records?await query(c,"SELECT "+headers.map(h=>"left(cast("+qi(h)+" AS varchar),200) AS "+qi(h)).join(",")+" FROM "+view+" LIMIT 5"):[];
-  const insight=fnum(records)+" of "+fnum(d.fullRowCount)+" source rows"+(scope==="selected"||scope==="linked"?" match the selection.":scope==="geography"?" overlap selected postal prefixes (comparison only).":scope==="ambiguous"?" shown unfiltered: competing verified paths.":scope==="unlinked"?" shown unfiltered: no verified path.":" are available.")+(chart?.labels.length?" Highest displayed group: "+chart.labels[0]+" ("+fnum(chart.values[0])+").":"");
-  cards.push({id:d.id,name:d.name,records,totalRows:d.fullRowCount,value,metric,aggregationLabel,scope,dimension,dimensions:availableDimensions(d),chart,headers,preview,insight});
+  const insight=fnum(records)+" of "+fnum(d.fullRowCount)+" source rows"+(scope==="selected"||scope==="linked"?" match the selection.":scope==="geography"?" overlap selected postal prefixes (comparison only).":scope==="partial"?" match the verified subset; ambiguous paths excluded.":scope==="ambiguous"?" shown unfiltered: competing verified paths.":scope==="unlinked"?" shown unfiltered: no verified path.":" are available.")+(chart?.labels.length?" Highest displayed group: "+chart.labels[0]+" ("+fnum(chart.values[0])+").":"");
+  cards.push({id:d.id,name:d.name,records,totalRows:d.fullRowCount,value,metric,aggregationLabel,scope,dimension,dimensions:availableDimensions(d),chart,headers,preview,insight,filterCoverage:evidence.get(d.id),geoTargets:geoTargets(d),dateDimensions:availableDimensions(d).filter(h=>dimensionKind(d,h)==="date"),previewSelectable:headers.filter(h=>selectableDimension(d,h)&&dimensionKind(d,h)!=="date")});
  }
  let connected=null;
  if(model){
   const extra=orders&&scopes.has(orders.id)?{view:scopes.get(orders.id),key:orderKey,label:description+" · whole matching orders"}:null;
   connected=await connectedReport(c,model,{trendGrain:trend,rankCount:limit===20?20:10},extra);
-  connected.crossScope=seed?(extra?"cohort":"independent"):"all";
+  connected.crossScope=filters.length?(extra?"cohort":"independent"):"all";
  }
- return {schemaVersion:26,selection:appliedSelection,description,trendGrain:trend,rankCount:limit,cards,connected,linkedCount:cards.filter(t=>t.scope==="selected"||t.scope==="linked").length,comparisonCount:cards.filter(t=>t.scope==="geography").length,unlinkedCount:cards.filter(t=>t.scope==="unlinked"||t.scope==="ambiguous").length};
+ return {schemaVersion:26,filters,selection:filters.at(-1)||null,selectedEntity:filters.at(-1)||null,description,trendGrain:trend,rankCount:limit,cards,connected,compositeRelationships:arr(session.compositeLinks),linkedCount:cards.filter(t=>["selected","linked","partial"].includes(t.scope)).length,comparisonCount:cards.filter(t=>t.scope==="geography").length,unlinkedCount:cards.filter(t=>t.scope==="unlinked"||t.scope==="ambiguous").length};
 }
 export async function queryLargeAnalytics(session,datasetId,options){
  if(datasetId==="__workspace"){const db=await connection(session.dbPath,session.dir);try{return await workspaceReport(db.c,session,options||{});}finally{db.close();}}

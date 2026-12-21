@@ -143,3 +143,55 @@ test('commerce time-trend click uses the displayed period and resets correctly',
   assert.equal(none.connected.kpis.find(x=>x.label==='Orders').value,0);
  });
 });
+
+test('filter stack ORs values within one field, ANDs fields, removes one filter and resets',async()=>{
+ await analyze(files,async r=>{
+  const all=await queryLargeAnalytics(r.session,'__workspace',{}),get=n=>all.cards.find(x=>x.name.endsWith(n));
+  const customer=get('olist_customers_dataset.csv'),table=(column,value)=>({kind:'table',tableId:customer.id,column,value});
+  const a=table('customer_state','SP'),b=table('customer_state','RJ'),c=table('customer_city','City A');
+  const both=await queryLargeAnalytics(r.session,'__workspace',{filters:[a,b,c,a]});
+  assert.equal(both.filters.length,3);assert.equal(both.selectedEntity.value,'City A');
+  assert.equal(both.connected.kpis.find(x=>x.label==='Orders').value,1);
+  assert.equal(both.cards.find(x=>x.id===customer.id).records,1);
+  const removed=await queryLargeAnalytics(r.session,'__workspace',{filters:[a,b]});assert.equal(removed.connected.kpis.find(x=>x.label==='Orders').value,3);
+  const none=await queryLargeAnalytics(r.session,'__workspace',{filters:[a,table('customer_city','City C')]});
+  assert.equal(none.connected.kpis.find(x=>x.label==='Orders').value,0);
+  const reset=await queryLargeAnalytics(r.session,'__workspace',{filters:[]});assert.deepEqual(reset.cards.map(x=>x.records),all.cards.map(x=>x.records));assert.equal(reset.selectedEntity,null);
+  await assert.rejects(queryLargeAnalytics(r.session,'__workspace',{filters:Array(13).fill(a)}),/up to 12/);
+ });
+});
+test('shared path combines seller and product restrictions on the same line before reaching orders',async()=>{
+ await analyze(files,async r=>{
+  const all=await queryLargeAnalytics(r.session,'__workspace',{}),get=n=>all.cards.find(x=>x.name.endsWith(n));
+  const product=get('olist_products_dataset.csv'),seller=get('olist_sellers_dataset.csv');
+  const match=await queryLargeAnalytics(r.session,'__workspace',{filters:[{kind:'table',tableId:product.id,column:'product_id',value:'p1'},{kind:'table',tableId:seller.id,column:'seller_id',value:'s1'}]});
+  assert.equal(match.connected.kpis.find(x=>x.label==='Orders').value,2);
+  const conflict=await queryLargeAnalytics(r.session,'__workspace',{filters:[{kind:'table',tableId:product.id,column:'product_id',value:'p1'},{kind:'table',tableId:seller.id,column:'seller_id',value:'s3'}]});
+  assert.equal(conflict.connected.kpis.find(x=>x.label==='Orders').value,0);
+  assert.equal(conflict.cards.find(x=>x.name.endsWith('olist_order_items_dataset.csv')).records,0);
+  const commerce=await queryLargeAnalytics(r.session,'__workspace',{filters:[{kind:'commerce',filterId:'category',value:'Alpha'},{kind:'commerce',filterId:'seller',value:'s3'}]});
+  assert.equal(commerce.connected.kpis.find(x=>x.label==='Orders').value,0);
+ });
+});
+test('explicit geolocation role produces a customer postal cohort without identity inference',async()=>{
+ await analyze(files,async r=>{
+  const full=await queryLargeAnalytics(r.session,'__workspace',{}),geo=full.cards.find(x=>x.name.endsWith('olist_geolocation_dataset.csv')),customer=full.cards.find(x=>x.name.endsWith('olist_customers_dataset.csv'));
+  assert.ok(geo.geoTargets.some(x=>x.id===customer.id));
+  const result=await queryLargeAnalytics(r.session,'__workspace',{filters:[{kind:'table',tableId:geo.id,column:'geolocation_city',value:'City C',postalTargetId:customer.id}]});
+  assert.equal(result.connected.kpis.find(x=>x.label==='Orders').value,1);
+  assert.equal(result.cards.find(x=>x.id===customer.id).records,1);
+  assert.equal(result.cards.find(x=>x.id===geo.id).records,1);
+  assert.match(result.filters[0].label,/postal cohort/);
+  await assert.rejects(queryLargeAnalytics(r.session,'__workspace',{filters:[{kind:'table',tableId:geo.id,column:'geolocation_city',value:'City C',postalTargetId:'unverified'}]}),/verified, unambiguous/);
+ });
+});
+test('compound key lookup uses complete tuples, not mistaken component-wise joins',async()=>{
+ await analyze({'orderlines.csv':'order_id,line_id,category\no1,1,Books\no1,2,Toys\no2,1,Toys\no2,2,Books\n','events.csv':'order_id,line_id,event_id,amount\no1,1,e1,10\no1,1,e2,20\no1,2,e3,40\no2,1,e4,90\no2,2,e5,8\n'},async r=>{
+  const full=await queryLargeAnalytics(r.session,'__workspace',{}),source=full.cards.find(x=>x.name.endsWith('orderlines.csv'));
+  assert.equal(full.compositeRelationships.length,1);
+  const result=await queryLargeAnalytics(r.session,'__workspace',{filters:[{kind:'table',tableId:source.id,column:'category',value:'Books'}]});
+  const event=result.cards.find(x=>x.name.endsWith('events.csv'));assert.equal(event.records,3);assert.equal(event.value,38);assert.equal(event.scope,'linked');
+  const exact=await queryLargeAnalytics(r.session,'__workspace',{filters:[{kind:'table',tableId:source.id,column:'order_id',value:'o1'},{kind:'table',tableId:source.id,column:'line_id',value:'1'}]});
+  assert.equal(exact.cards.find(x=>x.name.endsWith('events.csv')).value,30);
+ });
+});
