@@ -6,7 +6,7 @@ import io
 import math
 import unittest
 import zipfile
-from relational_engine import AdvancedRelationalEngine, clean_scalar
+from engine import AdvancedRelationalEngine, clean_scalar
 
 def order_fixture():
     e = AdvancedRelationalEngine()
@@ -71,6 +71,22 @@ class RelationalCompatibilityTests(unittest.TestCase):
         e.discover_relationships()
         r=select(e,("sellers","seller_id","s1"))
         self.assertEqual(r["headline_metric"]["filtered"],10)
+
+    def test_shared_order_does_not_reexpand_other_seller_items(self):
+        e = order_fixture()
+        r = select(e, ("sellers", "seller_id", "s1"))
+        self.assertEqual(r["tables"]["sellers"]["filtered_rows"], 1)
+        self.assertEqual(r["tables"]["orders"]["filtered_rows"], 3)
+        self.assertEqual(r["tables"]["items"]["filtered_rows"], 3)
+        self.assertEqual(r["headline_metric"]["filtered"], 370)
+
+    def test_empty_related_scope_is_not_unlinked(self):
+        e = order_fixture()
+        r = select(e, ("sellers", "seller_city", "NoCity"))
+        self.assertEqual(r["tables"]["sellers"]["filtered_rows"], 0)
+        self.assertEqual(r["tables"]["orders"]["filtered_rows"], 0)
+        self.assertEqual(r["tables"]["items"]["filtered_rows"], 0)
+        self.assertEqual(r["tables"]["independent"]["filtered_rows"], 2)
 
     def test_city_cross_filter_matches_sql_oracle(self):
         e = order_fixture()
