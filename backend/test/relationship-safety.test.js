@@ -52,3 +52,94 @@ test('Fact-to-fact relationship remains unresolved without a verified orders hub
  const subset=Object.fromEntries(Object.entries(files).filter(([name])=>name.includes('order_items')||name.includes('order_payments')||name.includes('order_reviews')));
  await analyze(subset,async r=>{assert.equal(r.connectedReport,null);assert.ok(r.relationships.some(l=>l.matches>0&&!l.qualified&&!l.uniqueA&&!l.uniqueB));assert.equal(r.relationships.filter(l=>l.bridgeVia).length,0);});
 });
+
+test('live workspace cross-filter propagates source selection across verified paths and preserves raw grain',async()=>{
+ await analyze(files, async r=>{
+  const full=await queryLargeAnalytics(r.session,'__workspace',{});
+  assert.equal(full.cards.length,9);
+  const table=(result,name)=>result.cards.find(c=>c.name.endsWith(name));
+  const totals=x=>Object.fromEntries(x.connected.kpis.map(k=>[k.label,k.value]));
+  const source=table(full,'product_category_name_translation.csv');
+  const result=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'table',tableId:source.id,column:'product_category_name_english',value:'Alpha'}});
+  assert.equal(result.linkedCount,8);assert.equal(result.comparisonCount,1);assert.equal(result.unlinkedCount,0);
+  assert.equal(table(result,'olist_products_dataset.csv').records,2);
+  assert.equal(table(result,'olist_order_items_dataset.csv').records,3);
+  assert.equal(table(result,'olist_orders_dataset.csv').records,2);
+  assert.equal(table(result,'olist_order_payments_dataset.csv').records,4);
+  assert.equal(table(result,'olist_order_reviews_dataset.csv').records,4);
+  assert.equal(table(result,'olist_geolocation_dataset.csv').records,2);
+  assert.equal(table(result,'olist_geolocation_dataset.csv').scope,'geography');
+  assert.equal(table(result,'olist_order_items_dataset.csv').value,6); // sum of freight for selected line items
+  assert.equal(totals(result).Orders,2);assert.equal(totals(result)['Item sales'],100);assert.equal(totals(result)['Recorded payments'],100);
+  assert.equal(totals(result)['Average review score'],3.5);
+  assert.equal(result.connected.crossScope,'cohort');
+  assert.ok(result.cards.every(c=>c.records<=c.totalRows&&c.preview.length<=5));
+  const restored=await queryLargeAnalytics(r.session,'__workspace',{selection:null});
+  assert.deepEqual(restored.cards.map(c=>c.records),full.cards.map(c=>c.records));
+  assert.deepEqual(totals(restored),totals(full));
+ });
+});
+test('commerce chart click filters whole order baskets and all linked table cards; repeated payments do not inflate totals',async()=>{
+ await analyze(files,async r=>{
+  const result=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'commerce',filterId:'payment',value:'voucher'}});
+  const k=Object.fromEntries(result.connected.kpis.map(x=>[x.label,x.value]));
+  assert.equal(k.Orders,1);assert.equal(k['Line items'],2);assert.equal(k['Item sales'],70);assert.equal(k['Recorded payments'],70);assert.equal(k['Average review score'],3);
+  assert.equal(result.cards.find(x=>x.name.endsWith('olist_order_payments_dataset.csv')).records,2);
+  assert.equal(result.cards.find(x=>x.name.endsWith('olist_products_dataset.csv')).records,2);
+  assert.equal(result.connected.charts.find(x=>x.filterId==='payment').values.reduce((a,b)=>a+b,0),70);
+  const empty=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'commerce',filterId:'payment',value:"x' OR 1=1 --"}});
+  assert.equal(empty.connected.kpis.find(x=>x.label==='Orders').value,0);
+ });
+});
+test('non-commerce workspace propagates through verified lookup chains; unrelated tables stay independent',async()=>{
+ const generic={'customers.csv':'customer_id,customer_name\nc1,Alice\nc2,Bob\n','sales.csv':'customer_id,product_id,Revenue\nc1,p1,100\nc1,p2,50\nc2,p2,20\n','products.csv':'product_id,category\np1,Books\np2,Toys\n','other.csv':'region,amount\nNorth,7\nSouth,8\n'};
+ await analyze(generic,async r=>{
+  const full=await queryLargeAnalytics(r.session,'__workspace',{});
+  assert.equal(full.connected,null);
+  const products=full.cards.find(t=>t.name.endsWith('products.csv'));
+  const result=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'table',tableId:products.id,column:'category',value:'Books'}});
+  const sales=result.cards.find(t=>t.name.endsWith('sales.csv')),customers=result.cards.find(t=>t.name.endsWith('customers.csv')),other=result.cards.find(t=>t.name.endsWith('other.csv'));
+  assert.equal(sales.value,100);assert.equal(sales.records,1);assert.equal(customers.records,1);assert.equal(other.records,2);assert.equal(other.scope,'unlinked');
+  await assert.rejects(queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'table',tableId:products.id,column:'fake',value:'Books'}}),/Invalid source/);
+ });
+});
+
+test('geographic comparisons narrow by selected postal prefixes without becoming identity joins',async()=>{
+ await analyze(files,async r=>{
+  const result=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'commerce',filterId:'customer-state',value:'RJ'}});
+  const geo=result.cards.find(c=>c.name.endsWith('olist_geolocation_dataset.csv'));
+  assert.equal(geo.scope,'geography');assert.equal(geo.records,1);assert.equal(result.connected.kpis.find(x=>x.label==='Orders').value,1);
+  const fromGeo=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'table',tableId:geo.id,column:'geolocation_state',value:'SP'}});
+  assert.equal(fromGeo.connected.crossScope,'independent');assert.equal(fromGeo.connected.kpis.find(x=>x.label==='Orders').value,3);
+  assert.equal(fromGeo.cards.find(c=>c.name.endsWith('olist_customers_dataset.csv')).scope,'geography');
+  assert.equal(fromGeo.cards.find(c=>c.name.endsWith('olist_customers_dataset.csv')).records,2);
+ });
+});
+test('cross-filter uses full rows rather than 100-row previews on 120,000 records',async()=>{
+ const n=120000;
+ const big='customer_id,transaction_id,Revenue\n'+Array.from({length:n},(_,i)=>'c'+(i%2+1)+',t'+i+',1').join('\n')+'\n';
+ await analyze({'customers.csv':'customer_id,customer_name\nc1,Alice\nc2,Bob\n','transactions.csv':big},async r=>{
+  const full=await queryLargeAnalytics(r.session,'__workspace',{});
+  const customers=full.cards.find(t=>t.name.endsWith('customers.csv'));
+  const result=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'table',tableId:customers.id,column:'customer_name',value:'Alice'}});
+  const t=result.cards.find(t=>t.name.endsWith('transactions.csv'));assert.equal(t.records,n/2);assert.equal(t.value,n/2);assert.equal(t.preview.length,5);
+ });
+});
+test('ambiguous competing lookup paths are not guessed',async()=>{
+ const fixture={'customers.csv':'customer_id,customer_name\nc1,Alice\nc2,Bob\n','sales.csv':'customer_id,customer_name,Revenue\nc1,Alice,100\nc2,Bob,200\n'};
+ await analyze(fixture,async r=>{
+  const customers=r.datasets.find(t=>t.name.endsWith('customers.csv'));
+  assert.equal(r.relationships.filter(l=>l.qualified).length,2);
+  const result=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'table',tableId:customers.id,column:'customer_name',value:'Alice'}});
+  const sales=result.cards.find(t=>t.name.endsWith('sales.csv'));
+  assert.equal(sales.scope,'ambiguous');assert.equal(sales.records,2);assert.equal(sales.value,300);
+ });
+});
+test('commerce time-trend click uses the displayed period and resets correctly',async()=>{
+ await analyze(files,async r=>{
+  const day=await queryLargeAnalytics(r.session,'__workspace',{trendGrain:'week',selection:{kind:'commerce',filterId:'trend',value:'2024-12-30',period:'week'}});
+  assert.equal(day.connected.kpis.find(x=>x.label==='Orders').value,3);
+  const none=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'commerce',filterId:'trend',value:'2025-02-01',period:'month'}});
+  assert.equal(none.connected.kpis.find(x=>x.label==='Orders').value,0);
+ });
+});

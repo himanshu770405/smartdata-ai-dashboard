@@ -213,3 +213,12 @@ test('offline relationship mappings distinguish a verified order bridge from geo
   assert.match(r.main.textContent,/Many-to-many: review required/);
  }
 });
+test('cross-filter snapshot captures every table scope; offline never promises new server joins',()=>{
+ const data=fixture([row(1,'9/5/2012')]);
+ data.crossWorkspace={description:'category = Books',selection:{kind:'table',tableId:'sales',column:'category',value:'Books'},cards:[{id:'sales',name:'Sales.csv',records:1,totalRows:4,value:100,aggregationLabel:'Sum · Revenue',scope:'linked',insight:'1 matched record',headers:['Order ID'],preview:[{'Order ID':'001'}],chart:{title:'Category',labels:['Books'],values:[100],aggregationLabel:'Sum'}},{id:'geo',name:'Geolocation.csv',records:2,totalRows:10,value:2,aggregationLabel:'Record count',scope:'geography',headers:[],preview:[]}]};
+ data.activeSlide='cross';
+ for(const mode of ['interactive','static']){
+  const r=render(data,mode);assert.match(r.main.textContent,/category = Books/);assert.match(r.main.textContent,/verified key path/);assert.match(r.main.textContent,/postal comparison only/);assert.match(r.main.textContent,/requires the original server workspace/);assert.doesNotMatch(r.main.textContent,/Some saved fields could not be displayed/);
+  assert.match(r.html,/connect-src 'none'/);
+ }
+});

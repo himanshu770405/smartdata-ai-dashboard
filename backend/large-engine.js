@@ -338,16 +338,17 @@ async function buildConnected(c,tables,links){
  const statuses=(await query(c,"SELECT DISTINCT order_status v FROM connected_orders WHERE order_status IS NOT NULL ORDER BY 1 LIMIT 100")).map(x=>String(x.v));
  return {kind:"commerce",states,statuses,hasPayments:!!payments,hasReviews:!!reviews,hasCustomers:!!customers,hasFreight:!!field(items,"freight_value"),hasDelivery:!!field(orders,"order_delivered_customer_date"),hasLate:!!field(orders,"order_estimated_delivery_date"),members:[orders,items,customers,products,sellers,payments,reviews,translation].filter(Boolean).map(compactMeta),orderBridge:{hub:compactMeta(orders),factIds:[items,payments,reviews].filter(Boolean).map(t=>t.id)},identity:customers&&field(customers,"customer_unique_id")?"Unique customer ID":"Customer ID"};
 }
-async function connectedReport(c,m,options={}){
+async function connectedReport(c,m,options={},crossScope=null){
  const grain=["week","month","year","quarter"].includes(options.grain)?options.grain:"all",trend=["week","month","year"].includes(options.trendGrain)?options.trendGrain:"month";
  const clauses=[],days={week:7,month:30,quarter:90,year:365};
+ if(crossScope)clauses.push("order_key IN (SELECT "+normalized(qi(crossScope.key))+" FROM "+crossScope.view+")");
  if(grain!=="all")clauses.push("order_date >= (SELECT max(order_date) FROM connected_order_core)-INTERVAL '"+days[grain]+" days'");
  if(m.states.includes(options.state))clauses.push("customer_state="+qs(options.state));
  if(m.statuses.includes(options.status))clauses.push("order_status="+qs(options.status));
  const where=clauses.length?" WHERE "+clauses.join(" AND "):"",and=where?where+" AND ":" WHERE ";
  const r=(await query(c,"SELECT count(*) orders,count(distinct customer_key) customers,coalesce(sum(item_count),0) items,sum(item_sales) sales,sum(freight) freight,sum(payment_value) payments,avg(item_sales) aov,avg(delivery_days) delivery,100*avg(late_delivery) late,sum(score_sum)/nullif(sum(score_count),0) rating,sum(score_count) reviews FROM connected_orders"+where))[0];
  const allOrders=await count(c,"SELECT count(*) n FROM connected_orders");
- const reportScope={filtered:clauses.length>0,records:number(r.orders),totalRows:allOrders,filters:[...(grain!=="all"?["Last "+days[grain]+" days of available order dates"]:[]),...(m.states.includes(options.state)?["Customer state: "+options.state]:[]),...(m.statuses.includes(options.status)?["Order status: "+options.status]:[])]};
+ const reportScope={filtered:clauses.length>0,records:number(r.orders),totalRows:allOrders,filters:[...(crossScope?[crossScope.label]:[]),...(grain!=="all"?["Last "+days[grain]+" days of available order dates"]:[]),...(m.states.includes(options.state)?["Customer state: "+options.state]:[]),...(m.statuses.includes(options.status)?["Order status: "+options.status]:[])]};
  const scopeLabel=(reportScope.filtered?"Filtered "+reportScope.records+" of "+allOrders:"All "+allOrders)+" connected orders";
  const kpis=[{label:"Orders",value:number(r.orders)},{label:"Item sales",value:number(r.sales)},{label:"Line items",value:number(r.items)},{label:"Customers",value:number(r.customers),note:m.identity},{label:"Avg. item sales per order with items",value:r.aov==null?null:number(r.aov)}];
  if(m.hasFreight)kpis.push({label:"Freight total",value:r.freight==null?null:number(r.freight)});
@@ -358,8 +359,8 @@ async function connectedReport(c,m,options={}){
  const kpiOps={"Orders":"Record count","Item sales":"Sum of item sales","Line items":"Sum of matched line-item counts","Customers":"Distinct customer IDs","Avg. item sales per order with items":"Average of orders with items","Freight total":"Sum of matched freight","Recorded payments":"Sum of recorded payments","Average review score":"Average of scored reviews","Average delivery days":"Average of valid delivered orders","Late deliveries (%)":"Percentage of deliveries with known estimated dates"};
  for(const k of kpis){k.aggregationLabel=kpiOps[k.label]||"Computed metric";k.scope=scopeLabel;}
  const charts=[],limit=Number(options.rankCount)===20?20:10,mode=options.rankMode==="bottom"?"ASC":"DESC";
- const chart=async(title,table,col,measure,extra="")=>{const grainNote=table==="connected_lines"?"Matched line items":table==="connected_payments"?"Matched payment records":"Connected orders";const matched=table==="connected_orders"?"":" AND EXISTS(SELECT 1 FROM connected_order_core o WHERE o.order_key="+table+".order_key)";const rs=await query(c,"SELECT cast("+col+" AS VARCHAR) label,"+measure+" val,count(*) OVER() group_count FROM "+table+and+col+" IS NOT NULL "+matched+" "+extra+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+mode+",label LIMIT "+limit);if(rs.length)charts.push({title,labels:rs.map(x=>String(x.label)),values:rs.map(x=>number(x.val)),aggregationLabel:measure.startsWith("count")?"Record count":measure.includes("payment")?"Sum of recorded payments":"Sum of item sales",scope:scopeLabel+" · "+grainNote+" · non-empty group values · "+(mode==="ASC"?"Bottom ":"Top ")+Math.min(limit,number(rs[0].group_count))+" / "+number(rs[0].group_count)+" groups",groupCount:number(rs[0].group_count)})};
- const tr=await query(c,"SELECT cast(date_trunc("+qs(trend)+",order_date) AS VARCHAR) label,sum(item_sales) val,count(*) OVER() group_count FROM connected_orders"+and+"order_date IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 36");tr.reverse();if(tr.length)charts.push({title:"Item sales trend",labels:tr.map(x=>String(x.label).slice(0,10)),values:tr.map(x=>number(x.val)),trend:true,aggregationLabel:"Sum of item sales per "+trend,scope:scopeLabel+" · dated orders · latest "+tr.length+" / "+number(tr[0].group_count)+" periods"});
+ const chart=async(title,table,col,measure,extra="")=>{const grainNote=table==="connected_lines"?"Matched line items":table==="connected_payments"?"Matched payment records":"Connected orders";const matched=table==="connected_orders"?"":" AND EXISTS(SELECT 1 FROM connected_order_core o WHERE o.order_key="+table+".order_key)";const rs=await query(c,"SELECT cast("+col+" AS VARCHAR) label,"+measure+" val,count(*) OVER() group_count FROM "+table+and+col+" IS NOT NULL "+matched+" "+extra+" GROUP BY 1 HAVING val IS NOT NULL ORDER BY val "+mode+",label LIMIT "+limit);if(rs.length)charts.push({title,filterId:CONNECTED_FILTERS.find(f=>f.title===title)?.id,labels:rs.map(x=>String(x.label)),values:rs.map(x=>number(x.val)),aggregationLabel:measure.startsWith("count")?"Record count":measure.includes("payment")?"Sum of recorded payments":"Sum of item sales",scope:scopeLabel+" · "+grainNote+" · non-empty group values · "+(mode==="ASC"?"Bottom ":"Top ")+Math.min(limit,number(rs[0].group_count))+" / "+number(rs[0].group_count)+" groups",groupCount:number(rs[0].group_count)})};
+ const tr=await query(c,"SELECT cast(date_trunc("+qs(trend)+",order_date) AS VARCHAR) label,sum(item_sales) val,count(*) OVER() group_count FROM connected_orders"+and+"order_date IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY 1 DESC LIMIT 36");tr.reverse();if(tr.length)charts.push({title:"Item sales trend",filterId:"trend",labels:tr.map(x=>String(x.label).slice(0,10)),values:tr.map(x=>number(x.val)),trend:true,aggregationLabel:"Sum of item sales per "+trend,scope:scopeLabel+" · dated orders · latest "+tr.length+" / "+number(tr[0].group_count)+" periods"});
  await chart("Item sales by product category","connected_lines","category","sum(item_sales)");
  await chart("Item sales by customer state","connected_orders","customer_state","sum(item_sales)");
  await chart("Orders by status","connected_orders","order_status","count(*)");
@@ -435,10 +436,124 @@ export async function runLargeAnalysis({files,dir,jobId,token,parseOne,onProgres
    datasets.push({id:d.id,name:d.name,headers:d.headers,displayHeaders:headers,rows,input:d.input,blank:d.blank,duplicates:d.duplicates,missing:d.missing,fullRowCount:d.fullRowCount,serverAnalyzed:true,large:previewOnly,analysisJob:{id:jobId,token},serverAnalytics:analysis,sourceIndex:d.sourceIndex});
   }
   if(connected&&datasets.length)datasets[0].connectedReport=connected;
-  return {datasets,relationships:links,files:responseFiles,errors,warnings,connectedReport:connected,session:{dbPath,dir,tables,model}};
+  return {datasets,relationships:links,files:responseFiles,errors,warnings,connectedReport:connected,session:{dbPath,dir,tables,model,links}};
  }finally{db.close();}
 }
+// The only SQL identifiers used by commerce chart selections are fixed server-owned definitions.
+const CONNECTED_FILTERS=[
+ {id:"category",title:"Item sales by product category",table:"connected_lines",column:"category"},
+ {id:"customer-state",title:"Item sales by customer state",table:"connected_orders",column:"customer_state"},
+ {id:"status",title:"Orders by status",table:"connected_orders",column:"order_status"},
+ {id:"seller-state",title:"Item sales by seller state",table:"connected_lines",column:"seller_state"},
+ {id:"product",title:"Item sales by product",table:"connected_lines",column:"product_label"},
+ {id:"seller",title:"Item sales by seller",table:"connected_lines",column:"seller_label"},
+ {id:"payment",title:"Recorded payments by method",table:"connected_payments",column:"payment_type"},
+ {id:"trend",title:"Item sales trend",table:"connected_orders",column:"order_date",period:true}
+];
+const availableDimensions=d=>d.profile.dimensions.filter(h=>d.headers.includes(h));
+const selectableDimension=(d,h)=>availableDimensions(d).includes(h);
+const dimensionKind=(d,h)=>d.profile.fieldTypes.find(f=>f.name===h)?.kind;
+const dimensionExpression=(d,h,trend)=>dimensionKind(d,h)==="date"&&!/^(day|month|year|week)$/i.test(h)?"cast(date_trunc("+qs(trend)+","+dateVal(qi(h),d.profile.dateOrder)+") AS VARCHAR)":"cast("+qi(h)+" AS VARCHAR)";
+const chooseDimension=(d,wanted)=>selectableDimension(d,wanted)?wanted:d.profile.autoDimensions.find(h=>d.headers.includes(h))||availableDimensions(d).find(h=>dimensionKind(d,h)==="date")||availableDimensions(d)[0]||"";
+// Breadth-first propagation using only verified lookup keys. Equal-length competing paths
+// are not arbitrarily chosen. A semi-join can never multiply a target's original rows.
+async function workspaceReport(c,session,options){
+ const {tables,model}=session,links=arr(session.links),byId=new Map(tables.map(d=>[d.id,d]));
+ const trend=["week","month","year"].includes(options.trendGrain)?options.trendGrain:"month",limit=[5,10,20].includes(Number(options.rankCount))?Number(options.rankCount):10;
+ const requested=options.selection,selection=requested&&typeof requested==="object"?requested:null;
+ const dimensions=options.dimensions&&typeof options.dimensions==="object"?options.dimensions:{};
+ let seed=null,seedPredicate="",description="",appliedSelection=null;
+ const orders=model&&byId.get(model.orderBridge.hub.id),orderKey=orders&&field(orders,"order_id");
+ if(selection){
+  if(typeof selection.value!=="string"||selection.value.length>500)throw Error("Invalid chart selection.");
+  if(selection.kind==="commerce"){
+   const def=CONNECTED_FILTERS.find(f=>f.id===selection.filterId);
+   if(!orders||!def||(def.id==="payment"&&!model.hasPayments))throw Error("No verified order cohort for this selection.");
+   const period=["week","month","year"].includes(selection.period)?selection.period:trend;
+   const expr=def.period?"cast(date_trunc("+qs(period)+","+qi(def.column)+") AS VARCHAR)":qi(def.column);
+   seed=orders;seedPredicate=normalized(qi(orderKey))+" IN (SELECT order_key FROM "+def.table+" WHERE "+expr+"="+qs(selection.value)+")";
+   description=def.title+" = "+selection.value+" (whole matching orders)";
+   appliedSelection={kind:"commerce",filterId:def.id,value:selection.value,period};
+  }else if(selection.kind==="table"){
+   seed=byId.get(selection.tableId);
+   if(!seed||!selectableDimension(seed,selection.column))throw Error("Invalid source table or group field.");
+   const period=["week","month","year"].includes(selection.period)?selection.period:trend;
+   seedPredicate=dimensionExpression(seed,selection.column,period)+"="+qs(selection.value);
+   description=seed.name.split(" / ").at(-1)+" · "+selection.column+" = "+selection.value;
+   appliedSelection={kind:"table",tableId:seed.id,column:selection.column,value:selection.value,period};
+  }else throw Error("Invalid chart selection.");
+ }
+ const graph=new Map(tables.map(t=>[t.id,[]]));
+ for(const l of links){
+  if(!l.qualified||l.aggregateOnly||postal(l.ha)||postal(l.hb)||!byId.has(l.a.id)||!byId.has(l.b.id)||!byId.get(l.a.id).headers.includes(l.ha)||!byId.get(l.b.id).headers.includes(l.hb))continue;
+  graph.get(l.a.id).push({to:l.b.id,fromKey:l.ha,toKey:l.hb});
+  graph.get(l.b.id).push({to:l.a.id,fromKey:l.hb,toKey:l.ha});
+ }
+ const scopes=new Map(),distance=new Map(),paths=new Map(),parents=new Map(),queue=[];
+ if(seed){
+  distance.set(seed.id,0);paths.set(seed.id,1);queue.push(seed.id);
+  for(let i=0;i<queue.length;i++){const id=queue[i],depth=distance.get(id);for(const edge of graph.get(id)){
+   if(!distance.has(edge.to)){distance.set(edge.to,depth+1);paths.set(edge.to,paths.get(id));parents.set(edge.to,{from:id,...edge});queue.push(edge.to);}
+   else if(distance.get(edge.to)===depth+1)paths.set(edge.to,Math.min(2,paths.get(edge.to)+paths.get(id)));
+  }}
+  for(const id of queue){
+   const d=byId.get(id),view="workspace_scope_"+tables.indexOf(d),parent=parents.get(id);
+   if(paths.get(id)!==1||parent&&!scopes.has(parent.from))continue;
+   const predicate=id===seed.id?seedPredicate:normalized("x."+qi(parent.toKey))+" IN (SELECT "+normalized(qi(parent.fromKey))+" FROM "+scopes.get(parent.from)+" WHERE "+qi(parent.fromKey)+" IS NOT NULL)";
+   await c.run("CREATE TEMP VIEW "+view+" AS SELECT x.* FROM "+d.table+" x WHERE "+predicate);
+   scopes.set(id,view);
+  }
+ }
+ // Geographic comparisons use only selected postal values. They never feed back
+ // into identity paths or create new order cohorts. Union prefixes from linked
+ // sources, preserving the geographic table's original row grain.
+ const geoScopes=new Map();
+ if(seed){
+  for(const d of tables){
+   if(scopes.has(d.id)||distance.has(d.id))continue;
+   const comparisons=[];
+   for(const l of links){
+    if(!l.aggregateOnly||!l.matches||!postal(l.ha)||!postal(l.hb))continue;
+    const parent=l.a.id===d.id?l.b.id:l.b.id===d.id?l.a.id:null;
+    if(!parent||!scopes.has(parent))continue;
+    const own=l.a.id===d.id?l.ha:l.hb,other=l.a.id===d.id?l.hb:l.ha;
+    if(!d.headers.includes(own)||!byId.get(parent)?.headers.includes(other))continue;
+    comparisons.push(normalized("x."+qi(own))+" IN (SELECT "+normalized(qi(other))+" FROM "+scopes.get(parent)+" WHERE "+qi(other)+" IS NOT NULL)");
+   }
+   if(comparisons.length){
+    const view="workspace_geo_"+tables.indexOf(d);
+    await c.run("CREATE TEMP VIEW "+view+" AS SELECT x.* FROM "+d.table+" x WHERE "+comparisons.join(" OR "));
+    geoScopes.set(d.id,view);
+   }
+  }
+ }
+ const cards=[],fnum=v=>number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
+ for(const d of tables){
+  const view=scopes.get(d.id)||geoScopes.get(d.id)||d.table,scope=seed?(scopes.has(d.id)?(d===seed?"selected":"linked"):geoScopes.has(d.id)?"geography":distance.has(d.id)?"ambiguous":"unlinked"):"all";
+  const dimension=chooseDimension(d,dimensions[d.id]),field=d.profile.fieldTypes.find(f=>d.headers.includes(f.name)&&f.kind==="additive")||d.profile.fieldTypes.find(f=>d.headers.includes(f.name)&&["nonadditive","numeric"].includes(f.kind));
+  const metric=field?.name||"",operation=field?.defaultAggregation||"rows",expression=field?operation+"("+numeric(qi(metric))+")":"count(*)",aggregationLabel=field?AGG_LABELS[operation]+" · "+metric:"Record count";
+  const r=(await query(c,"SELECT count(*) n,"+expression+" val FROM "+view))[0],records=number(r.n),value=r.val==null?null:number(r.val);
+  let chart=null;
+  if(dimension){
+   const expr=dimensionExpression(d,dimension,trend),rs=await query(c,"SELECT "+expr+" label,"+expression+" val,count(*) OVER() groups FROM "+view+" WHERE "+expr+" IS NOT NULL GROUP BY 1 HAVING val IS NOT NULL ORDER BY val DESC,label LIMIT "+limit);
+   chart={title:dimension,labels:rs.map(x=>String(x.label).slice(0,500)),values:rs.map(x=>number(x.val)),groupCount:number(rs[0]?.groups),aggregationLabel,trend:dimensionKind(d,dimension)==="date"};
+   // Do not advertise a truncated value as an exact filter.
+   chart.selectable=rs.map(x=>String(x.label).length<=500);
+  }
+  const headers=d.headers.slice(0,12),preview=records?await query(c,"SELECT "+headers.map(h=>"left(cast("+qi(h)+" AS varchar),200) AS "+qi(h)).join(",")+" FROM "+view+" LIMIT 5"):[];
+  const insight=fnum(records)+" of "+fnum(d.fullRowCount)+" source rows"+(scope==="selected"||scope==="linked"?" match the selection.":scope==="geography"?" overlap selected postal prefixes (comparison only).":scope==="ambiguous"?" shown unfiltered: competing verified paths.":scope==="unlinked"?" shown unfiltered: no verified path.":" are available.")+(chart?.labels.length?" Highest displayed group: "+chart.labels[0]+" ("+fnum(chart.values[0])+").":"");
+  cards.push({id:d.id,name:d.name,records,totalRows:d.fullRowCount,value,metric,aggregationLabel,scope,dimension,dimensions:availableDimensions(d),chart,headers,preview,insight});
+ }
+ let connected=null;
+ if(model){
+  const extra=orders&&scopes.has(orders.id)?{view:scopes.get(orders.id),key:orderKey,label:description+" · whole matching orders"}:null;
+  connected=await connectedReport(c,model,{trendGrain:trend,rankCount:limit===20?20:10},extra);
+  connected.crossScope=seed?(extra?"cohort":"independent"):"all";
+ }
+ return {schemaVersion:26,selection:appliedSelection,description,trendGrain:trend,rankCount:limit,cards,connected,linkedCount:cards.filter(t=>t.scope==="selected"||t.scope==="linked").length,comparisonCount:cards.filter(t=>t.scope==="geography").length,unlinkedCount:cards.filter(t=>t.scope==="unlinked"||t.scope==="ambiguous").length};
+}
 export async function queryLargeAnalytics(session,datasetId,options){
+ if(datasetId==="__workspace"){const db=await connection(session.dbPath,session.dir);try{return await workspaceReport(db.c,session,options||{});}finally{db.close();}}
  if(datasetId==="__connected"){if(!session.model)throw Error("No verified connected business model");const db=await connection(session.dbPath,session.dir);try{return await connectedReport(db.c,session.model,options);}finally{db.close();}}
  const d=session.tables.find(t=>t.id===datasetId);if(!d)throw Error("Dataset not found");
  const db=await connection(session.dbPath,session.dir);try{return await aggregate(db.c,d,options);}finally{db.close();}
