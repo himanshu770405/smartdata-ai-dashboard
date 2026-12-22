@@ -44,3 +44,20 @@ On the 1,000-row seller dimension, EXPLAIN ANALYZE of the case-insensitive looku
 7. For frequent all-city reads, evaluate pre-aggregation or scoped caching against the real workload. Benchmark on the specific production PostgreSQL version and plan before committing to latency claims.
 
 Only the test branch is changed. The original schema has not been installed in production.
+
+## Current sandbox engine — V5/V6/V7 consolidated repair
+
+The sandbox entry point is now the verified common V7 repair. Original submitted
+V5/V6/V7 files are archived byte-for-byte in `submissions/`; the named Python
+modules run the repaired shared core. See [V7 consolidated test report](V7_CONSOLIDATED_TEST_REPORT.md)
+for reproduced bugs, 75 Python regression tests, API/JS checks, independent
+1.602M-row benchmark and remaining limitations.
+
+```sh
+python run_v7_regressions.py
+python benchmark_v7_consolidated.py
+python relational_engine_v6.py --port 8765
+```
+
+The preview runs at http://127.0.0.1:8765 on the same machine, using synthetic
+demo records. Main and live deployment are not changed.
