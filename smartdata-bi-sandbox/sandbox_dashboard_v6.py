@@ -7,7 +7,7 @@ import json
 import math
 from collections import defaultdict
 
-from relational_engine_v6_integrated import SmartDataIntegratedEngine, PeriodSelection
+from relational_engine_v7_fixed import SmartDataV7Engine, PeriodSelection
 from relational_engine_v3 import index_key, safe_number
 
 ROOT=Path(__file__).resolve().parent
@@ -22,7 +22,7 @@ DEMO = [
 
 
 def demo_engine():
-    e=SmartDataIntegratedEngine()
+    e=SmartDataV7Engine()
     e.ingest_rows("sellers",({"seller_id":s,"seller_city":c} for c,s,o,d,v in DEMO),["seller_id"])
     e.ingest_rows("orders",({"order_id":o,"order_date":d} for c,s,o,d,v in DEMO),["order_id"])
     e.ingest_rows("order_items",({"item_id":i,"seller_id":s,"order_id":o,"price":v}
@@ -52,6 +52,8 @@ class DashboardApp:
     def state(self, grain="monthly", city=None, period=None, period_grain=None):
         if grain not in ("weekly","monthly","yearly"):
             raise ValueError("Unsupported chart period")
+        if bool(period) != bool(period_grain):
+            raise ValueError("Period and filter grain must be specified together")
         filters=[]
         if city:
             if city not in self.cities:
@@ -82,7 +84,7 @@ def make_handler(app):
                 return self.respond(404,b'{"error":"Not found"}',"application/json")
             if len(url.query)>1000:
                 return self.respond(400,b'{"error":"Query too long"}',"application/json")
-            p=parse_qs(url.query)
+            p=parse_qs(url.query, keep_blank_values=True)
             try:
                 allowed={"grain","city","period","period_grain"}
                 if set(p)-allowed or any(len(v)!=1 for v in p.values()):
@@ -103,7 +105,7 @@ def make_handler(app):
             self.wfile.write(data)
     return Handler
 
-if __name__=="__main__":
+def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port",type=int,default=8765)
     args=parser.parse_args()
@@ -111,3 +113,7 @@ if __name__=="__main__":
     server=HTTPServer(("127.0.0.1",args.port),make_handler(app))
     print(f"Sandbox preview: http://127.0.0.1:{server.server_port}",flush=True)
     server.serve_forever()
+
+
+if __name__=="__main__":
+    main()
