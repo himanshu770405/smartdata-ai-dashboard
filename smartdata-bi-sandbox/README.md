@@ -61,3 +61,19 @@ python relational_engine_v6.py --port 8765
 
 The preview runs at http://127.0.0.1:8765 on the same machine, using synthetic
 demo records. Main and live deployment are not changed.
+
+## V8 memory and website compatibility validation
+
+V8 is now the active sandbox candidate (V7 remains available). See
+[V8 performance and actual file validation](V8_MEMORY_WEBSITE_VALIDATION_REPORT.md)
+for the 449.7 MiB peak on 1.602M synthetic records, 84 Python tests, 20
+native backend tests and the existing 500k-row Sales Records file comparison.
+
+```sh
+python run_v8_regressions.py
+python benchmark_v8.py
+python sandbox_dashboard_v8.py --port 8765
+```
+
+This is offline testing, not a live deployment. The production backend is
+still Node/DuckDB, and no new hosting service has been created.
