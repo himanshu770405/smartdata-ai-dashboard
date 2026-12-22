@@ -21,8 +21,8 @@ DEMO = [
 ]
 
 
-def demo_engine():
-    e=SmartDataV7Engine()
+def demo_engine(engine_class=SmartDataV7Engine):
+    e=engine_class()
     e.ingest_rows("sellers",({"seller_id":s,"seller_city":c} for c,s,o,d,v in DEMO),["seller_id"])
     e.ingest_rows("orders",({"order_id":o,"order_date":d} for c,s,o,d,v in DEMO),["order_id"])
     e.ingest_rows("order_items",({"item_id":i,"seller_id":s,"order_id":o,"price":v}
@@ -32,8 +32,8 @@ def demo_engine():
 
 
 class DashboardApp:
-    def __init__(self):
-        self.engine=demo_engine()
+    def __init__(self, engine_class=SmartDataV7Engine):
+        self.engine=demo_engine(engine_class)
         self.city_by_seller={index_key("seller_id",r["seller_id"]):r["seller_city"] for r in self.engine.tables["sellers"].rows}
         self.cities=sorted(set(self.city_by_seller.values()))
         self.city_baseline=self.city_values(range(len(self.engine.tables["order_items"].rows)))
