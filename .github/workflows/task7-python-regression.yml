@@ -8,12 +8,20 @@ permissions:
 jobs:
   regression:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Run V8 regression suite
         working-directory: smartdata-bi-sandbox
         run: python run_v8_regressions.py
+      - name: Install native backend dependencies
+        working-directory: backend
+        run: npm install --no-audit --no-fund
+      - name: Run cross-engine parity
+        run: node smartdata-bi-sandbox/task7_native_parity.mjs
