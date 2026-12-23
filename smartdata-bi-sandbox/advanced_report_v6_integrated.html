@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmartData AI — Sandbox Advanced Report</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--card:#141e32;--border:#2b3852;--txt:#f1f5ff;--sub:#a7b5cc;--accent:#9b85ff;--cyan:#63dfce}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 system-ui,sans-serif}
+main{width:min(1200px,100%);margin:auto;padding:clamp(12px,3vw,32px)}header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:18px}
+h1,h2,p{margin:0}h1{font-size:clamp(20px,3vw,27px)}h2{font-size:16px}p,small,.muted{color:var(--sub)}button{cursor:pointer;color:var(--txt);background:#202b45;border:1px solid var(--border);border-radius:9px;padding:10px 13px;font:inherit}button:hover,button:focus-visible{border-color:var(--cyan);outline:2px solid var(--cyan);outline-offset:2px}button[aria-pressed=true]{border-color:var(--accent);background:#342952}button:disabled{opacity:.45;cursor:wait}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:12px}.card{min-width:0;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px}
+.metric{font-size:clamp(18px,3vw,27px);font-weight:750;line-height:1.25;margin:7px 0;overflow-wrap:anywhere}.chartgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:14px;margin-top:16px}.toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:9px;justify-content:space-between;margin-bottom:14px}
+.list{display:grid;gap:8px;max-height:500px;overflow-y:auto;padding:3px}.barrow{width:100%;text-align:left;padding:10px;display:block;background:#172139}.rowhead{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}.rowhead strong{text-transform:capitalize;overflow-wrap:anywhere}.rowhead span{font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums}
+.track{height:8px;border-radius:10px;background:#405170;overflow:hidden}.selected{display:block;height:100%;background:var(--accent);border-radius:10px}.chips{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:14px}.chip{background:#222d45;border:1px solid var(--border);border-radius:20px;padding:5px 11px}.legend{font-size:12px;color:var(--sub);padding:8px 0}.legend b{color:var(--accent)}#alert{color:#fbbf24;min-height:24px}#status{color:var(--cyan);font-size:13px}footer{margin-top:18px;color:var(--sub);font-size:12px}.tabs{display:flex;gap:6px;flex-wrap:wrap}
+</style>
+</head>
+<body><main>
+<header><div><small>SmartData AI · Sandbox preview</small><h1>Advanced Report</h1><p id="dataset">Loading relational demo…</p></div><button id="clear">Clear all filters</button></header>
+<div class="chips"><span id="filters" class="chip">No filter</span><span id="status" role="status"></span></div>
+<div id="alert" role="alert"></div>
+<section class="kpis" aria-label="Key indicators">
+  <div class="card"><small>Filtered revenue</small><div id="rev" class="metric">—</div><small id="base"></small></div>
+  <div class="card"><small>Revenue share</small><div id="share" class="metric">—</div><small>Of full baseline</small></div>
+  <div class="card"><small>Matching orders</small><div id="orders" class="metric">—</div><small id="ordersbase"></small></div>
+  <div class="card"><small>Matching sellers</small><div id="sellers" class="metric">—</div><small id="sellersbase"></small></div>
+  <div class="card"><small>Matching order items</small><div id="items" class="metric">—</div><small id="itemsbase"></small></div>
+</section>
+<section class="chartgrid">
+  <article class="card"><div class="toolbar"><h2>Revenue by seller city</h2><small>Click a city</small></div><div class="legend"><b>Selected</b> / baseline revenue</div><div id="cities" class="list"></div></article>
+  <article class="card"><div class="toolbar"><h2>Revenue trends</h2><div class="tabs" id="grains"><button data-grain="weekly" aria-pressed="false">Weekly</button><button data-grain="monthly" aria-pressed="true">Monthly</button><button data-grain="yearly" aria-pressed="false">Yearly</button></div></div><div class="legend"><b>Selected</b> / baseline revenue · Click a period</div><div id="trends" class="list"></div><p id="trendnote"></p></article>
+</section>
+<footer>Separate sandbox only · Real engine calculations on synthetic demo data · No production deployment</footer>
+</main>
+<script>
+'use strict';
+let city=null, period=null, periodGrain=null, grain='monthly', generation=0;
+const $=id=>document.getElementById(id);
+const number=n=>n==null?'—':new Intl.NumberFormat('en-IN',{maximumFractionDigits:2}).format(n);
+const money=n=>n==null?'—':'₹'+number(n);
+function text(id,value){$(id).textContent=value;}
+function bar(parent,label,highlighted,total,selected,action){
+  const el=document.createElement('button');el.className='barrow';el.type='button';el.setAttribute('aria-pressed',String(selected));el.addEventListener('click',action);
+  const head=document.createElement('div');head.className='rowhead';const name=document.createElement('strong');name.textContent=label;
+  const values=document.createElement('span');values.textContent=money(highlighted)+' / '+money(total);head.append(name,values);
+  const track=document.createElement('div');track.className='track';const fill=document.createElement('span');fill.className='selected';
+  fill.style.width=(total>0?Math.min(100,Math.max(0,(highlighted??0)/total*100)):0)+'%';track.append(fill);el.append(head,track);parent.append(el);
+}
+function render(r){
+  const k=r.kpis; text('dataset',r.dataset.name+' · '+number(r.dataset.rows)+' rows across 3 tables');
+  text('rev',money(k.metric_filtered));text('base','Baseline '+money(k.metric_total));text('share',number(k.share_pct)+'%');
+  for(const [id,t] of [['orders','orders'],['sellers','sellers'],['items','order_items']]){text(id,number(r.tables[t].highlighted_rows));text(id+'base','of '+number(r.tables[t].total_rows)+' baseline');}
+  text('filters',[city?'City: '+city:null,period?'Period: '+period+' ('+periodGrain+')':null].filter(Boolean).join(' · ')||'No filter');
+  const c=$('cities');c.replaceChildren();for(const g of r.city_series)bar(c,g.label,g.highlighted,g.baseline,city===g.label,()=>{city=city===g.label?null:g.label;refresh();});
+  const t=$('trends');t.replaceChildren();for(const g of r.date_series)bar(t,g.date,g.metric_highlighted,g.metric_total,period===g.date&&periodGrain===grain,()=>{if(period===g.date&&periodGrain===grain){period=null;periodGrain=null;}else{period=g.date;periodGrain=grain;}refresh();});
+  text('trendnote',r.date_series_meta.available?(r.date_series_meta.excluded_rows?number(r.date_series_meta.excluded_rows)+' rows without usable dates excluded.':'Calendar period starts · Monday weeks'):(r.date_series_meta.reason||'No date trend'));
+  text('status',number(r.query_ms)+' ms · '+(r.date_series_meta.baseline_cache_hit?'Cached baseline':'Calculated baseline'));
+}
+async function refresh(){
+  const request=++generation;
+  const params=new URLSearchParams({grain});if(city)params.set('city',city);if(period){params.set('period',period);params.set('period_grain',periodGrain);}
+  text('status','Calculating…');text('alert','');
+  try{const res=await fetch('/api/dashboard?'+params);const r=await res.json();if(request!==generation)return;if(!res.ok)throw Error(r.error||'Request failed');render(r);}
+  catch(err){if(request===generation){text('status','');text('alert','Unable to calculate: '+err.message);}}
+}
+$('clear').addEventListener('click',()=>{city=null;period=null;periodGrain=null;refresh();});
+for(const b of $('grains').querySelectorAll('button'))b.addEventListener('click',()=>{grain=b.dataset.grain;for(const tab of $('grains').querySelectorAll('button'))tab.setAttribute('aria-pressed',String(tab===b));refresh();});
+refresh();
+</script></body></html>
