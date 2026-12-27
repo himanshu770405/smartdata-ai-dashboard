@@ -10,6 +10,18 @@ class ConstantHash(SmartDataV8Engine):
         return 0
 
 class CompactTests(unittest.TestCase):
+    def test_vid_is_exact_identifier_and_relationship_key(self):
+        e=SmartDataV8Engine()
+        e.ingest_rows("vendors",[{"vendor_vid":"001","vendor_name":"Alpha"},{"vendor_vid":"1","vendor_name":"Beta"}])
+        e.ingest_rows("sales",[{"vendor_vid":"001","revenue":40},{"vendor_vid":"1","revenue":60}])
+        self.assertEqual([r["vendor_vid"] for r in e.tables["vendors"].rows],["001","1"])
+        self.assertEqual(len(e.discover_relationships()),2)
+        self.assertIsNone(e._metric_policy("vendor_vid"))
+        e.set_filters([{"table":"vendors","column":"vendor_name","value":"Alpha"}])
+        self.assertEqual(e.compute_live_dashboard("revenue")["headline_metric"]["filtered"],40)
+        for col in ("vid","uuid","guid","order_key"):
+            self.assertIsNone(e._metric_policy(col))
+
     def test_collision_is_not_duplicate(self):
         e=ConstantHash()
         r=e.ingest_rows("rows",[{"id":"001","price":10},{"id":"002","price":20},{"id":"001","price":10}])
