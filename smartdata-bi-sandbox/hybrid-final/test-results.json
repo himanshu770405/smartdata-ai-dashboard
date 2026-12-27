@@ -1,0 +1,101 @@
+{
+  "tests": [
+    {
+      "name": "baseline",
+      "records": 6,
+      "total": 304000,
+      "status": "verified",
+      "checks": {
+        "kpis": 5,
+        "trendBuckets": 4,
+        "rowFlags": 6,
+        "tableCounts": 3
+      }
+    },
+    {
+      "name": "city",
+      "records": 2,
+      "total": 123000,
+      "status": "verified",
+      "checks": {
+        "kpis": 5,
+        "trendBuckets": 4,
+        "rowFlags": 6,
+        "tableCounts": 3
+      }
+    },
+    {
+      "name": "city-week",
+      "records": 2,
+      "total": 123000,
+      "status": "verified",
+      "checks": {
+        "kpis": 5,
+        "trendBuckets": 6,
+        "rowFlags": 6,
+        "tableCounts": 3
+      }
+    },
+    {
+      "name": "city-year",
+      "records": 2,
+      "total": 123000,
+      "status": "verified",
+      "checks": {
+        "kpis": 5,
+        "trendBuckets": 2,
+        "rowFlags": 6,
+        "tableCounts": 3
+      }
+    },
+    {
+      "name": "product",
+      "records": 2,
+      "total": 147000,
+      "status": "verified",
+      "checks": {
+        "kpis": 5,
+        "trendBuckets": 4,
+        "rowFlags": 6,
+        "tableCounts": 3
+      }
+    },
+    {
+      "name": "city-and-product",
+      "records": 1,
+      "total": 82000,
+      "status": "verified",
+      "checks": {
+        "kpis": 5,
+        "trendBuckets": 4,
+        "rowFlags": 6,
+        "tableCounts": 3
+      }
+    },
+    {
+      "name": "no-match",
+      "records": 0,
+      "total": 0,
+      "status": "verified",
+      "checks": {
+        "kpis": 5,
+        "trendBuckets": 4,
+        "rowFlags": 6,
+        "tableCounts": 3
+      }
+    },
+    {
+      "name": "month-click",
+      "records": 2,
+      "total": 123000,
+      "status": "verified",
+      "checks": {
+        "kpis": 5,
+        "trendBuckets": 4,
+        "rowFlags": 6,
+        "tableCounts": 3
+      }
+    }
+  ],
+  "relationships": 2
+}
