@@ -63,7 +63,7 @@ function verificationInput(ctx,d,a,options){
  const dateTarget=a.highlight?.trend?.filterTarget;
  if(a.dateColumn&&!dateTarget)return {reason:'No unambiguous date source for verification'};
  const filters=a.scope?.workspace?.filters||[];
- if(filters.length!==options.filters.length||filters.some(f=>f.kind!=='table'))return {reason:'Only verified table filters can be independently checked'};
+ if(filters.length!==options.filters.length||filters.some(f=>f.kind!=='table'||f.postalTargetId))return {reason:'Only verified table filters can be independently checked'};
  const unique=new Set();
  const names=new Map(ds.map((t,i)=>[t.id,'source_'+i]));
  const normalized=filters.map(f=>{
@@ -149,4 +149,29 @@ export async function dashboard(ctx,datasetId,input={}){
   verification=checked.ok?compare(a,baseline,checked.result,d,workspace,ctx.r.datasets):{status:'not_checked',reason:checked.reason};
  }
  return {analytics:a,baseline,verification,workspace};
+}
+
+/** Optional verifier for the original website's existing authenticated analysis job.
+ * The caller passes the exact already-computed native report. Unsupported or
+ * oversized scopes are never labeled as verified, and a verifier failure does
+ * not prevent the native result from being returned.
+ */
+export async function verifyExistingAnalytics(ctx,datasetId,input,a){
+ const d=ctx.r.datasets.find(x=>x.id===datasetId);
+ if(!d||!a.highlight)return {status:'not_checked',reason:'Full-data highlight report is required'};
+ const opts={...input,filters:Array.isArray(input.filters)?input.filters:[],trendGrain:a.scope?.trendGrain||'month'};
+ const params=verificationInput(ctx,d,a,opts);
+ if(params.reason)return {status:'not_checked',reason:params.reason};
+ const checked=await worker(params.data);
+ if(!checked.ok)return {status:'not_checked',reason:checked.reason};
+ const key=JSON.stringify([d.id,a.metric,a.aggregation,a.dateColumn,opts.trendGrain]);
+ let baseline=ctx.baseline.get(key);
+ if(!baseline){
+  const b=opts.filters.length?await queryLargeAnalytics(ctx.r.session,d.id,{...opts,filters:[],contextPage:0,page:0}):a;
+  baseline={records:b.records,total:b.total,statistics:b.statistics};
+  if(ctx.baseline.size>=32)ctx.baseline.clear();
+  ctx.baseline.set(key,baseline);
+ }
+ const scope=await queryLargeAnalytics(ctx.r.session,'__workspace',opts);
+ return compare(a,baseline,checked.result,d,scope.cards,ctx.r.datasets);
 }

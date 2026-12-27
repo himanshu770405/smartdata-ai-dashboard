@@ -15,6 +15,10 @@ import { join } from "node:path";
 import { createReadStream } from "node:fs";
 import { runLargeAnalysis, queryLargeAnalytics, friendlyError } from "./large-engine.js";
 const app=express();
+// Opt-in staging frontend and verifier; existing production configuration remains unchanged.
+const PREVIEW=process.env.SMARTDATA_HYBRID_PREVIEW==="1";
+const HYBRID_VERIFY=process.env.SMARTDATA_HYBRID_VERIFY==="1";
+const FRONTEND_DIR=process.env.SMARTDATA_FRONTEND_DIR||"";
 const PORT=Number(process.env.PORT||10000);
 const SUPABASE_URL=(process.env.SUPABASE_URL||"").replace(/\/$/,"");
 const BRIDGE_TOKEN=process.env.SMARTDATA_BRIDGE_TOKEN||"";
@@ -22,32 +26,32 @@ const BUCKET=process.env.STORAGE_BUCKET||"smartdata-uploads";
 // The deployed frontend and future HTTPS custom domains are configured explicitly.
 const FRONTEND_ORIGINS=new Set([process.env.FRONTEND_ORIGIN, ...(process.env.FRONTEND_ORIGINS||"").split(",")].map(v=>String(v||"").trim().replace(/\/$/,"")).filter(Boolean));
 const SESSION_TTL_MS=30*60*1000, TEMP_TTL_MS=15*60*1000;
-const MAX_UPLOAD_BYTES=Math.min(Number(process.env.MAX_UPLOAD_BYTES||100*1024*1024),100*1024*1024);
+const MAX_UPLOAD_BYTES=Math.min(Number(process.env.MAX_UPLOAD_BYTES||100*1024*1024),(PREVIEW?12:100)*1024*1024);
 const MAX_EXPANDED_BYTES=Math.min(Number(process.env.MAX_EXPANDED_BYTES||100*1024*1024),100*1024*1024);
 const MAX_ENTRY_BYTES=Math.min(Number(process.env.MAX_ENTRY_BYTES||30*1024*1024),40*1024*1024);
-const MAX_FILES=Math.min(Number(process.env.MAX_FILES||20),20);
+const MAX_FILES=Math.min(Number(process.env.MAX_FILES||20),PREVIEW?4:20);
 const MAX_CELLS=2000000, MAX_TABLES=100;
 const SUPPORTED=new Set(["csv","tsv","txt","xlsx","xls","xlsm","ods","json","jsonl"]);
-const configured=()=>Boolean(SUPABASE_URL&&BRIDGE_TOKEN);
+const configured=()=>!PREVIEW&&Boolean(SUPABASE_URL&&BRIDGE_TOKEN);
 const safeName=(s="dataset")=>s.replace(/[^a-zA-Z0-9._-]/g,"_").slice(0,150)||"dataset";
 const extOf=(s="")=>s.toLowerCase().split(".").pop()||"";
 const errMsg=e=>friendlyError(e);
 app.set("trust proxy",1);
-app.use(helmet({crossOriginResourcePolicy:{policy:"cross-origin"}}));
+app.use(helmet({crossOriginResourcePolicy:{policy:"cross-origin"},...(FRONTEND_DIR?{contentSecurityPolicy:{directives:{defaultSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],imgSrc:["'self'","data:","blob:"],fontSrc:["'self'","data:"],connectSrc:["'self'"],workerSrc:["'self'","blob:"],objectSrc:["'none'"],baseUri:["'self'"],frameSrc:["'self'","blob:"],frameAncestors:["'none'"],upgradeInsecureRequests:PREVIEW?null:[]}}}:{})}));
 app.disable("x-powered-by");
 app.use((req,res,next)=>{if(req.path.startsWith("/api/")){res.set("Cache-Control","no-store");const origin=req.get("Origin");if(origin&&!FRONTEND_ORIGINS.has(origin))return res.status(403).json({error:"Origin not allowed. Contact the workspace administrator."});}next();});
 app.use(cors({origin(origin,cb){cb(null,!origin||FRONTEND_ORIGINS.has(origin));},methods:["GET","POST","OPTIONS"],allowedHeaders:["Content-Type","X-SmartData-Job-Token","Authorization"]}));
 app.use(express.json({limit:"25mb"}));
-app.use(rateLimit({windowMs:60000,limit:30,skip:req=>req.path.startsWith("/api/jobs/"),standardHeaders:"draft-7",legacyHeaders:false}));
+app.use(rateLimit({windowMs:60000,limit:30,skip:req=>req.path.startsWith("/api/jobs/")||(PREVIEW&&!req.path.startsWith("/api/")),standardHeaders:"draft-7",legacyHeaders:false}));
 // Test credit ledger is fail-closed and rejects production project credentials.
-app.use("/api/billing",billingRouter());
+app.use("/api/billing",PREVIEW?(_req,res)=>res.status(503).json({error:"Billing is disabled in the temporary preview."}):billingRouter());
 // Bulk conversion and analytics share the one heavy-job slot on the free server.
 app.use("/api/bulk-pdf",bulkPdfRouter({reserve:()=>{
  if(activeJobs||process.memoryUsage.rss()>160*1024**2)return null;
  activeJobs++;let released=false;
  return ()=>{if(!released){released=true;activeJobs=Math.max(0,activeJobs-1);}};
 }}));
-const upload=multer({storage:multer.diskStorage({destination:tmpdir(),filename(_req,_file,cb){cb(null,"smartdata-upload-"+randomUUID());}}),limits:{fileSize:MAX_UPLOAD_BYTES,files:MAX_FILES,fields:2,fieldSize:1024}});
+const upload=multer({storage:multer.diskStorage({destination:tmpdir(),filename(_req,_file,cb){cb(null,"smartdata-upload-"+randomUUID());}}),limits:{fileSize:PREVIEW?5*1024*1024:MAX_UPLOAD_BYTES,files:MAX_FILES,fields:2,fieldSize:1024}});
 let activeJobs=0;
 async function bridge(body){
  if(!configured())throw new Error("Supabase bridge is not configured");
@@ -213,11 +217,22 @@ app.post("/api/analytics",async(req,res)=>{
  const j=jobs.get(req.body?.jobId);if(!authorized(req,j)||!j.session)return res.status(410).json({error:"Analysis session expired. Re-upload original files for live filters."});
  if(activeJobs||j.querying)return res.status(503).json({error:"Server busy. Try applying filters again."});
  j.querying=true;activeJobs++;
- try{const analytics=await queryLargeAnalytics(j.session,req.body.datasetId,req.body.options||{});j.updated=Date.now();res.json({ok:true,analytics});}
+ try{
+  const options=req.body.options||{},datasetId=req.body.datasetId;
+  const analytics=await queryLargeAnalytics(j.session,datasetId,options);
+  if(HYBRID_VERIFY&&options.highlightContext===true&&datasetId!=="__workspace"&&datasetId!=="__connected"){
+   try{
+    const {verifyExistingAnalytics}=await import("../smartdata-bi-sandbox/hybrid-final/hybrid.mjs");
+    analytics.engineVerification=await verifyExistingAnalytics({r:{session:j.session,datasets:j.result.datasets},baseline:j.hybridBaselines??=new Map()},datasetId,options,analytics);
+   }catch{analytics.engineVerification={status:"not_checked",reason:"Independent verifier could not finish; native analytics retained"};}
+  }
+  j.updated=Date.now();res.json({ok:true,analytics});
+ }
  catch(e){res.status(422).json({error:errMsg(e)});}
  finally{j.querying=false;activeJobs=Math.max(0,activeJobs-1);if(j.releaseRequested)await cleanupJob(j);}
 });
 async function startLargeJob(files,res,temporary=false){
+ if(PREVIEW)temporary=true;
  const job={id:randomUUID(),token:randomUUID(),status:"processing",progress:10,stage:"upload",message:"Upload received · preparing validation",temporary,updated:Date.now()};
  jobs.set(job.id,job);res.status(202).json({ok:true,pending:true,jobId:job.id,token:job.token,progress:10,stage:"upload",message:job.message,temporary});
  const warnings=[],fileIds=new Map();let cloudId=null,cloudOk=!temporary&&configured();
@@ -249,11 +264,11 @@ async function startLargeJob(files,res,temporary=false){
  }catch(e){job.status="failed";job.result={ok:false,error:errMsg(e),warnings,errors:[{name:"Server processing",message:errMsg(e)}]};if(cloudId)await dbWrite("processing_jobs",{status:"failed",error_message:errMsg(e).slice(0,1000)},cloudId).catch(()=>{});}
  finally{job.updated=Date.now();await Promise.all(files.map(f=>unlink(f.path).catch(()=>{})));if(!job.session&&job.dir)await rm(job.dir,{recursive:true,force:true}).catch(()=>{});activeJobs=Math.max(0,activeJobs-1);if(job.releaseRequested)await cleanupJob(job);}
 }
-app.get("/healthz",(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.8.1",supportedArchives:["zip","7z"],supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
+app.get(["/healthz","/health"],(_req,res)=>res.json({ok:true,service:"smartdata-ai-backend",version:"2.8.1",hybridPreview:PREVIEW,hybridVerification:HYBRID_VERIFY,supportedArchives:PREVIEW?["zip"]:["zip","7z"],supabaseConfigured:configured(),limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxFiles:MAX_FILES}}));
 app.get("/api/status",async(_req,res)=>{
  let cloud={ok:false,database:false,privateStorage:false};
  if(configured()){try{cloud=await bridge({action:"ping"});}catch{}}
- res.json({ok:true,version:"2.8.1",supportedArchives:["zip","7z"],supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:700*1024*1024,maxEntryBytes:500*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
+ res.json({ok:true,version:"2.8.1",supportedArchives:PREVIEW?["zip"]:["zip","7z"],hybridPreview:PREVIEW,hybridVerification:HYBRID_VERIFY,supabaseConfigured:configured(),cloud,processing:"server",limits:{maxUploadBytes:MAX_UPLOAD_BYTES,maxExpandedBytes:(PREVIEW?25:700)*1024*1024,maxEntryBytes:(PREVIEW?25:500)*1024*1024,maxFiles:MAX_FILES,maxCells:MAX_CELLS}});
 });
 app.post("/api/upload",(req,res,next)=>{
  const size=Number(req.headers["content-length"]||0);
@@ -264,6 +279,9 @@ app.post("/api/upload",(req,res,next)=>{
  upload.array("files",MAX_FILES)(req,res,e=>{if(e){release();return next(e);}next();});
 },async(req,res)=>{
  const files=req.files||[];
+ if(PREVIEW&&files.length){try{
+  const {validatePreviewFiles}=await import("./hybrid-preview-guards.js");await validatePreviewFiles(files);
+ }catch{await Promise.all(files.map(f=>unlink(f.path).catch(()=>{})));activeJobs=Math.max(0,activeJobs-1);return res.status(400).json({error:"Preview accepts up to four CSV, Excel or ZIP files: 5 MB each, 12 MB total, no nested archives."});}}
  if(files.length&&files.reduce((n,f)=>n+f.size,0)<=MAX_UPLOAD_BYTES)return startLargeJob(files,res,req.body?.temporary==="true");
  const failures=[],warnings=[],responseFiles=[],tables=[],metadata=[];
  let cloudJobId=null,jobId=randomUUID(),cloudOk=configured();
@@ -330,6 +348,7 @@ app.post("/api/match",(req,res)=>{
   checkBudget(tables);res.json({ok:true,processing:"server",...analyze(tables)});
  }catch(e){res.status(422).json({error:errMsg(e)});}
 });
+if(FRONTEND_DIR)app.use(express.static(FRONTEND_DIR,{index:"index.html"}));
 app.use((e,_req,res,_next)=>res.status(e instanceof multer.MulterError?413:400).json({error:errMsg(e)}));
 app.listen(PORT,"0.0.0.0",()=>console.log("SmartData AI backend 2.8 listening"));
 

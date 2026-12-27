@@ -7,7 +7,31 @@ from complete cleaned original table rows, not from the native matching flags,
 and explicitly reports verified, mismatch or not checked. Both engines use their
 existing identity, relational and calendar rules. Mismatches are not concealed.
 
-## Run locally
+## Original website frontend (current Render preview)
+The Docker image now serves the pre-existing React dashboard at the root URL,
+including Overview, Analytics, Data Explorer, Data Relationships, Data Quality,
+Advanced Report and existing client-tool navigation. The primary backend is the
+original Node/DuckDB job API, with a bounded independent Python V8 verification
+result attached to the Advanced Report's full-data highlight response. No
+production deployment or database is modified. Guest temporary-only sessions,
+account redirects to the original site, and disabled billing are intentional.
+The Try demo action uploads the three synthetic CSV tables with the existing
+multi-file pipeline. The independent standalone UI remains runnable below, and
+is also preserved on backup/hybrid-standalone-2026-12-27.
+
+To test this integrated UI locally from the repository root:
+```sh
+npm ci && npm ci --prefix backend
+VITE_HYBRID_PREVIEW=1 VITE_API_BASE_URL="" npm run build
+cp smartdata-bi-sandbox/hybrid-final/fixture.json dist/demo-fixture.json
+node smartdata-bi-sandbox/hybrid-final/test-original-front.mjs
+```
+The test sends mixed CSV + XLSX + ZIP in one upload, checks the rendered HTML,
+temporary isolation, baseline revenue (304000), city and product highlight
+selections (123000 and 147000), weekly/monthly/yearly series comparison, and
+release/token/unsupported-file behavior. Verification remains bounded as below.
+
+## Run standalone locally
 From the repository root, with Node 22+ and Python 3.10+:
 ```sh
 npm ci --prefix backend
@@ -40,9 +64,9 @@ existing branches. Free instances can sleep or exhaust their shared usage budget
 ## Limits and safety
 Preview upload: at most 4 files, 5 MiB each, 12 MiB total, CSV, TSV, XLS/XLSX, ZIP
 with CSV/TSV entries; nested archives and embedded compressed workbooks are blocked.
-ZIP/XLSX expanded-size limit 25 MiB per archive. Up to three temporary upload
-sessions, 15-minute inactivity expiration, random 256-bit workspace tokens for
-session isolation. No permanent uploads or account integration. The preview is
+ZIP/XLSX expanded-size limit 25 MiB per archive. The integrated preview retains up to two temporary analysis sessions, with
+15-minute inactivity expiration and random job tokens for session isolation.
+The previous standalone server retains up to three upload sessions. No permanent uploads or account integration. The preview is
 not authenticated and is not intended for confidential or production data. PDF
 analysis, existing payment flow and 7z uploads are not part of this preview.
 One compute-intensive operation at a time; busy requests are rejected gracefully.
