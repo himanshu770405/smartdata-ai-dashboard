@@ -1,7 +1,9 @@
 name: Task 7 Python regression
 on:
   push:
-    branches: [test/task7-unified-engine]
+    branches: [test/task7-unified-engine, main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +24,17 @@ jobs:
         run: python run_v8_regressions.py
       - name: Install native backend dependencies
         working-directory: backend
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: Run cross-engine parity
         run: node smartdata-bi-sandbox/task7_native_parity.mjs
+      - name: Mixed CSV, XLSX, ZIP and Python/native parity via HTTP
+        run: |
+          PORT=17461 node backend/server.js > /tmp/task7-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:17461/healthz; then break; fi
+            sleep 1
+          done
+          node backend/test/task7-mixed-upload.mjs
+          node backend/test/task2-http-smoke.mjs

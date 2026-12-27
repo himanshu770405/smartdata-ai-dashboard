@@ -37,7 +37,7 @@ def sanitize_table_name(raw_name: str) -> str:
 @lru_cache(maxsize=2048)
 def column_kind(column: str) -> str:
     name = normalize_column(column)
-    if re.search(r"(?:^|_)(?:id|code|zip|postal|postcode|pincode|phone|sku|account|identifier)(?:_|$)", name):
+    if re.search(r"(?:^|_)(?:id|vid|uuid|guid|key|code|zip|postal|postcode|pincode|phone|sku|account|identifier)(?:_|$)", name):
         return "identifier"
     if re.search(r"(?:^|_)(?:date|datetime|timestamp|dob|year|month|week|day)(?:_|$)", name):
         return "date"
@@ -218,7 +218,7 @@ class AdvancedRelationalEngine:
     def _join_key_name(column: str) -> Optional[str]:
         """Conservative identity-key aliases; ordinary labels/statuses are not joins."""
         canonical = re.sub(r"[^a-z0-9]+", "_", column.strip().lower()).strip("_")
-        if not re.search(r"(?:^|_)(?:id|code)$", canonical):
+        if not re.search(r"(?:^|_)(?:id|vid|code)$", canonical):
             return None
         if re.search(r"(?:^|_)(?:postal|zip|postcode|geo|city|state|country|status)(?:_|$)", canonical):
             return None
