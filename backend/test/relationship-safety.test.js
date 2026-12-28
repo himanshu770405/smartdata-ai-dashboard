@@ -106,6 +106,13 @@ test('non-commerce workspace propagates through verified lookup chains; unrelate
   const result=await queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'table',tableId:products.id,column:'category',value:'Books'}});
   const sales=result.cards.find(t=>t.name.endsWith('sales.csv')),customers=result.cards.find(t=>t.name.endsWith('customers.csv')),other=result.cards.find(t=>t.name.endsWith('other.csv'));
   assert.equal(sales.value,100);assert.equal(sales.records,1);assert.equal(customers.records,1);assert.equal(other.records,2);assert.equal(other.scope,'unlinked');
+  const emptyFilters=[{kind:'table',tableId:products.id,column:'category',value:'Not a category'}];
+  const empty=await queryLargeAnalytics(r.session,'__workspace',{filters:emptyFilters});
+  const salesCard=empty.cards.find(t=>t.id===sales.id);
+  const detail=await queryLargeAnalytics(r.session,sales.id,{metric:'Revenue',filters:emptyFilters});
+  assert.equal(salesCard.records,0);
+  assert.equal(detail.total,0);
+  assert.equal(salesCard.value,detail.total,'empty additive totals must agree across workspace and detail');
   await assert.rejects(queryLargeAnalytics(r.session,'__workspace',{selection:{kind:'table',tableId:products.id,column:'fake',value:'Books'}}),/Invalid source/);
  });
 });

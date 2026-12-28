@@ -658,7 +658,7 @@ async function workspaceReport(c,session,options){
  for(const d of tables){
   const view=geoScopes.get(d.id)||scopes.get(d.id)||d.table,scope=status.get(d.id)||"all";
   const dimension=chooseDimension(d,dimensions[d.id]),field=d.profile.fieldTypes.find(f=>d.headers.includes(f.name)&&f.kind==="additive")||d.profile.fieldTypes.find(f=>d.headers.includes(f.name)&&["nonadditive","numeric"].includes(f.kind));
-  const metric=field?.name||"",operation=field?.defaultAggregation||"rows",expression=field?operation+"("+numeric(qi(metric))+")":"count(*)",aggregationLabel=field?AGG_LABELS[operation]+" · "+metric:"Record count";
+  const metric=field?.name||"",operation=field?.defaultAggregation||"rows",expression=field?(operation==="sum"?"coalesce(sum("+numeric(qi(metric))+"),0)":operation+"("+numeric(qi(metric))+")"):"count(*)",aggregationLabel=field?AGG_LABELS[operation]+" · "+metric:"Record count";
   const r=(await query(c,"SELECT count(*) n,"+expression+" val FROM "+view))[0],records=number(r.n),value=r.val==null?null:number(r.val);
   let chart=null;
   if(dimension){
